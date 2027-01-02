@@ -1,6 +1,8 @@
-//! Only bindings that cannot round-trip through the older LayoutPatch live here.
+//! Data that cannot round-trip through the older LayoutPatch JSON lives here.
 //! Keep the field address and its actual old representation, independently of
 //! unrelated edits to the owner, preset name or another binding.
+//! Direction tables have no legacy field; their stable scope and base survive
+//! old patch edits and revision changes, until that scope is deleted.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -72,7 +74,33 @@ impl<'a> Scope<'a> {
         for entry in self.entries(db)? {
             entry.restore(patch);
         }
+        patch.directions = self.load_directions(db)?;
         Ok(())
+    }
+
+    fn load_directions(self, db: &Connection) -> Result<Option<Vec<DirectionBinding>>> {
+        let saved = db
+            .query_row(
+                "SELECT version,length(entries),entries FROM wdeck_layout_directions_v1
+             WHERE kind=?1 AND subject=?2 AND base=?3",
+                params![self.kind, self.subject, self.base],
+                |row| {
+                    let version: i64 = row.get(0)?;
+                    let length: i64 = row.get(1)?;
+                    if version != 1 || !(0..=32768).contains(&length) {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                    row.get::<_, String>(2)
+                },
+            )
+            .optional()?;
+        saved
+            .map(|json| {
+                let table: Vec<DirectionBinding> = decode(&json)?;
+                validate_directions(&table).map_err(|_| LayoutError::Database)?;
+                Ok(table)
+            })
+            .transpose()
     }
 
     pub(super) fn project(
@@ -110,6 +138,7 @@ impl<'a> Scope<'a> {
         Changes {
             scope: self,
             entries,
+            directions: patch.directions.clone(),
         }
     }
 }
@@ -117,6 +146,7 @@ impl<'a> Scope<'a> {
 pub(super) struct Changes<'a> {
     scope: Scope<'a>,
     entries: Vec<Entry>,
+    directions: Option<Vec<DirectionBinding>>,
 }
 
 impl Changes<'_> {
@@ -136,6 +166,18 @@ impl Changes<'_> {
                 "INSERT INTO wdeck_layout_actions_v1(kind,subject,base,path,revision,entry)
                  VALUES(?1,?2,?3,?4,?5,?6)",
                 params![kind, subject, base, path, revision, encode(&entry)?],
+            )?;
+        }
+        db.execute(
+            "DELETE FROM wdeck_layout_directions_v1 WHERE kind=?1 AND subject=?2 AND base=?3",
+            params![kind, subject, base],
+        )?;
+        if let Some(table) = self.directions {
+            validate_directions(&table)?;
+            db.execute(
+                "INSERT INTO wdeck_layout_directions_v1(kind,subject,base,revision,version,entries)
+                 VALUES(?1,?2,?3,?4,1,?5)",
+                params![kind, subject, base, revision, encode(&table)?],
             )?;
         }
         Ok(())
@@ -261,6 +303,15 @@ impl LayoutPatch {
                     || available(id);
             }
         });
+        if let Some(table) = &self.directions {
+            for row in table {
+                if let Binding::SwitchApplication { id } = &row.binding {
+                    valid &= old.directions.iter().flatten().any(|previous| {
+                        matches!(&previous.binding, Binding::SwitchApplication { id: original } if original == id)
+                    }) || available(id);
+                }
+            }
+        }
         valid
     }
 }
@@ -299,6 +350,15 @@ pub(super) fn install(db: &Connection) -> Result<()> {
             revision INTEGER NOT NULL,
             entry TEXT NOT NULL,
             PRIMARY KEY(kind,subject,base,path)
+        );
+        CREATE TABLE IF NOT EXISTS wdeck_layout_directions_v1 (
+            kind TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            base TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            version INTEGER NOT NULL,
+            entries TEXT NOT NULL,
+            PRIMARY KEY(kind,subject,base)
         );",
     )?;
     // Old executables don't know about companion rows. Invalidate a changed
@@ -318,10 +378,18 @@ pub(super) fn install(db: &Connection) -> Result<()> {
             "kind='xbox' AND subject=OLD.owner AND base=OLD.base",
         ),
     ] {
+        let direction_scope = match table {
+            "owners" => "subject=OLD.owner AND kind IN ('owner','xbox')",
+            "presets" => "(kind='preset' AND subject=OLD.id) OR (kind='xbox' AND base=OLD.id)",
+            _ => scope,
+        };
         db.execute_batch(&format!(
             "CREATE TRIGGER IF NOT EXISTS wdeck_actions_delete_{table}_v1
              AFTER DELETE ON wdeck_layout_{table}
              BEGIN DELETE FROM wdeck_layout_actions_v1 WHERE {scope}; END;
+             CREATE TRIGGER IF NOT EXISTS wdeck_directions_delete_{table}_v1
+             AFTER DELETE ON wdeck_layout_{table}
+             BEGIN DELETE FROM wdeck_layout_directions_v1 WHERE {direction_scope}; END;
              CREATE TRIGGER IF NOT EXISTS wdeck_actions_edit_{table}_v1
              AFTER UPDATE OF {column} ON wdeck_layout_{table}
              WHEN OLD.{column} IS NOT NEW.{column}
@@ -356,6 +424,7 @@ fn migrate_down(
             return Changes {
                 scope,
                 entries: vec![Entry::LegacyDown],
+                directions: None,
             }
             .save(db, revision);
         }

@@ -1121,11 +1121,11 @@ pub(crate) fn drain(
         // A later edge in the same batch may already have requested the keyboard.
         if let InputEvent::System {
             generation,
-            action: SystemAction::SwitchApplication { .. },
+            action: SystemAction::SwitchApplication { .. } | SystemAction::RemoteInput,
         }
         | InputEvent::MappedSystem {
             generation,
-            action: SystemAction::SwitchApplication { .. },
+            action: SystemAction::SwitchApplication { .. } | SystemAction::RemoteInput,
             ..
         } = event
         {
@@ -1817,22 +1817,32 @@ mod fault_tests {
 
     #[test]
     fn keyboard_request_revokes_a_switch_from_the_same_batch() {
-        use crate::tests::gestures::*;
-        let now = Instant::now();
-        let preset = crate::tests::mapped_shortcuts(Preset::desktop(), 1);
-        let mut engine = handheld(now, Target::Ui { window: 1 }, preset);
-        timed(&mut engine, 2, Button::BackLeft, true, now);
-        timed(&mut engine, 1, Button::Down, true, now);
-        timed(&mut engine, 1, Button::Up, true, now);
-        let (tx, rx) = mpsc::channel();
-        drain(&mut engine, &mut FailingOutput::default(), &tx).unwrap();
-        assert_eq!(
-            rx.try_iter().collect::<Vec<_>>(),
-            [InputEvent::System {
-                generation: 1,
-                action: SystemAction::ToggleKeyboard
-            }]
-        );
+        for remote in [false, true] {
+            use crate::tests::gestures::*;
+            let now = Instant::now();
+            let mut preset = crate::tests::mapped_shortcuts(Preset::desktop(), 1);
+            if remote {
+                preset.fn_bindings.insert(
+                    Button::Down,
+                    crate::Binding::System {
+                        action: SystemAction::RemoteInput,
+                    },
+                );
+            }
+            let mut engine = handheld(now, Target::Ui { window: 1 }, preset);
+            timed(&mut engine, 2, Button::BackLeft, true, now);
+            timed(&mut engine, 1, Button::Down, true, now);
+            timed(&mut engine, 1, Button::Up, true, now);
+            let (tx, rx) = mpsc::channel();
+            drain(&mut engine, &mut FailingOutput::default(), &tx).unwrap();
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [InputEvent::System {
+                    generation: 1,
+                    action: SystemAction::ToggleKeyboard
+                }]
+            );
+        }
     }
 
     #[test]

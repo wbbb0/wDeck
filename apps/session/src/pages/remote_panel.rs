@@ -5,7 +5,7 @@ use crate::remote_input::{Command as Remote, Panel};
 const SAFETY: &str = "同网设备可直接连接并先占用。明文可被读取或篡改，请勿输入重要密码。";
 
 fn remote_dock(model: &Panel, title: &str) -> Field {
-    hud::dock_field("remote.dock", title, model.dock)
+    hud::dock_field("remote.dock", title, model.dock).keep_edit()
 }
 
 fn page(model: &Panel, card: bool, popup: bool) -> Page {
@@ -44,11 +44,12 @@ fn page(model: &Panel, card: bool, popup: bool) -> Page {
                     .networks
                     .iter()
                     .enumerate()
-                    .map(|(i, label)| (i.to_string(), label.clone())),
+                    .map(|(i, label)| (format!("{}-{i}", model.generation), label.clone())),
             );
             p.push(
                 Field::new("remote.network", "网络")
                     .choice_with_values(options, selected.unwrap_or(0))
+                    .keep_edit()
                     .off(model.busy),
             );
         }
@@ -61,7 +62,8 @@ fn page(model: &Panel, card: bool, popup: bool) -> Page {
     p.push(
         Field::new("remote.speed", "指针速度")
             .choice(["慢", "标准", "快"], usize::from(model.speed))
-            .default_value(1),
+            .default_value(1)
+            .keep_edit(),
     );
     p.push(remote_dock(model, "停靠位置"));
     if popup && model.enabled {
@@ -148,7 +150,10 @@ impl Core {
             }
             "remote.refresh" if model.enabled && !model.busy => Remote::Refresh,
             "remote.network" if model.enabled && !model.busy && generation == model.generation => {
-                let Ok(index) = value.parse::<usize>() else {
+                let Some(index) = value
+                    .strip_prefix(&format!("{generation}-"))
+                    .and_then(|i| i.parse::<usize>().ok())
+                else {
                     return Ok(());
                 };
                 if index >= model.networks.len() {
@@ -164,6 +169,7 @@ impl Core {
     pub(crate) fn remote_waiting(&mut self, revision: u64, waiting: bool) {
         if !waiting {
             self.pages.remote_waiting = None;
+            self.revoke_remote_wait();
         } else if self.remote_wait_valid(revision) {
             self.pages.remote_waiting = Some((self.focus.epoch, revision));
         }
@@ -280,12 +286,12 @@ mod tests {
         model.enabled = true;
         model.networks = vec!["Wi-Fi".into(), "有线网络".into()];
         let selection = page(&model, true, false);
-        assert!(selection.accepts(45, "remote.network", "0"));
-        assert!(selection.accepts(45, "remote.network", "1"));
-        assert!(!selection.accepts(44, "remote.network", "1"));
-        assert!(!selection.accepts(45, "remote.network", "2"));
+        assert!(selection.accepts(45, "remote.network", "45-0"));
+        assert!(selection.accepts(45, "remote.network", "45-1"));
+        assert!(!selection.accepts(44, "remote.network", "45-1"));
+        assert!(!selection.accepts(45, "remote.network", "45-2"));
         model.busy = true;
-        assert!(!page(&model, false, false).accepts(45, "remote.network", "0"));
+        assert!(!page(&model, false, false).accepts(45, "remote.network", "45-0"));
         assert!(page(&model, false, true).accepts(45, "remote.close", ""));
         model.busy = false;
         model.url = "http://192.0.2.1:8081/".into();

@@ -101,8 +101,37 @@ struct Gesture {
     remainder: [i16; 2],
 }
 
+#[test]
+fn slow_motion_carries_only_contiguous_same_direction_deltas() {
+    let mut gesture = Gesture::default();
+    let step = |x| Event::Move { x, y: 0 };
+    assert!(gesture.action(step(1), 0).is_none());
+    assert!(matches!(
+        gesture.action(step(1), 0),
+        Some(Action::Move(1, 0))
+    ));
+    assert!(gesture.action(step(1), 0).is_none());
+    assert!(matches!(
+        gesture.action(step(-2), 0),
+        Some(Action::Move(-1, 0))
+    ));
+    for barrier in [
+        Event::Click { button: Key::Left },
+        Event::Scroll { x: 1, y: 0 },
+        Event::Text { text: "x".into() },
+    ] {
+        assert!(gesture.action(step(1), 0).is_none());
+        assert!(gesture.action(barrier, 0).is_some());
+        assert!(gesture.action(step(1), 0).is_none());
+        assert!(gesture.action(step(1), 0).is_some());
+    }
+}
+
 impl Gesture {
     fn action(&mut self, event: Event, speed: u8) -> Option<Action> {
+        if !matches!(event, Event::Move { .. }) {
+            self.remainder = [0; 2];
+        }
         match event {
             Event::Move { x, y } => {
                 if self.speed != speed {
@@ -111,6 +140,9 @@ impl Gesture {
                 }
                 let scale = |delta: i16, rest: &mut i16| match speed {
                     0 => {
+                        if delta != 0 && delta.signum() != rest.signum() {
+                            *rest = 0
+                        }
                         let sum = *rest + delta;
                         *rest = sum % 2;
                         sum / 2

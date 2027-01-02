@@ -124,7 +124,7 @@ pub(super) struct State {
     server: Option<Server>,
     scanning: Option<Arc<AtomicBool>>,
     send: Sender<workers::Update>,
-    first: bool,
+    dismiss_epoch: Option<u64>,
     activity: u64,
     pub(super) dark: bool,
 }
@@ -158,7 +158,7 @@ impl State {
             server: None,
             scanning: None,
             send,
-            first: true,
+            dismiss_epoch: None,
             activity: 0,
             dark,
         })
@@ -177,7 +177,7 @@ impl State {
             dock: self.panel.dock,
             ..Default::default()
         };
-        self.first = true;
+        self.dismiss_epoch = None;
         self.activity = 0;
     }
 
@@ -257,10 +257,15 @@ impl Core {
         if !self.remote_shortcut_allowed() {
             return Ok(());
         }
-        if !self.remote_panel().enabled {
-            self.remote_command(Command::Enable(true))?
+        let opening = !self.remote_panel().enabled;
+        if opening {
+            self.remote_command(Command::Enable(true))?;
         }
-        self.present_remote_input()
+        self.present_remote_input()?;
+        if opening && self.remote_panel().enabled {
+            self.remote_input.dismiss_epoch = Some(self.focus.epoch);
+        }
+        Ok(())
     }
 
     fn remote_session_live(&self) -> bool {
@@ -278,11 +283,15 @@ impl Core {
         if live && matches!(cmd, Command::Enable(true)) {
             self.remote_input.dark = idle::developer_dark(&self.paths.runtime);
         }
+        let initial_panel = self.remote_panel_visible().then_some(self.focus.epoch);
         let state = &mut self.remote_input;
         let p = &state.panel;
         match cmd {
             Command::Enable(false) => state.stop(),
-            Command::Enable(true) if live && !p.enabled => state.start(None),
+            Command::Enable(true) if live && !p.enabled => {
+                state.start(None);
+                state.dismiss_epoch = initial_panel;
+            }
             Command::Refresh if live && p.enabled && !p.busy => state.start(None),
             Command::Network(g, i) if live && p.enabled && !p.busy && p.generation == g => {
                 if let Some(link) = state.links.get(i).cloned() {
@@ -299,6 +308,7 @@ impl Core {
                     Command::Dock(d) => pref.dock = d,
                     _ => return self.refresh_remote_panel(false),
                 }
+                state.dismiss_epoch = None;
                 if pref.speed != p.speed || pref.dock != p.dock {
                     if db::set(&self.db, KEY, &pref)
                         .and_then(|()| db::preference::<Preferences>(&self.db, KEY))
@@ -369,12 +379,27 @@ impl Core {
         Ok(())
     }
 
+    pub(crate) fn revoke_remote_wait(&mut self) {
+        self.remote_input.dismiss_epoch = None;
+    }
+
     pub(super) fn check_remote_input(&mut self) -> Result<()> {
         if !self.remote_panel().enabled {
             return Ok(());
         }
         if !self.remote_session_live() {
             return self.stop_remote_input();
+        }
+        // Once the original sheet is left or covered, a later visit to the
+        // same service must never reacquire permission to dismiss it.
+        if let Some(epoch) = self.remote_input.dismiss_epoch {
+            let pending = matches!(self.pages.pending_reader,Some((e,pages::Reader::RemoteInput)) if e==epoch);
+            if self.focus.epoch != epoch
+                || self.focus.nested_sidebar()
+                || !pending && !self.remote_panel_visible()
+            {
+                self.revoke_remote_wait();
+            }
         }
         let Some(server) = &self.remote_input.server else {
             return Ok(());
@@ -393,7 +418,7 @@ impl Core {
         if self.remote_input.panel.connected != connected {
             self.remote_input.panel.connected = connected;
             let first = connected
-                && std::mem::take(&mut self.remote_input.first)
+                && self.remote_input.dismiss_epoch.take() == Some(self.focus.epoch)
                 && !control.local_held()
                 && !self.remote_input.dark
                 && !self.control.idle.input_blocked();

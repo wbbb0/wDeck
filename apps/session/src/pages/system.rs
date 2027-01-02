@@ -671,7 +671,20 @@ impl Core {
         };
         let pending = self.pages.quick_toggles.get(&setting);
         let confirmed = pending.map(|(_, old, _)| *old).or(actual);
-        let state = setting.state_label(confirmed);
+        let panel = self.remote_panel();
+        let state = if setting == Setting::RemoteInput && panel.enabled {
+            if panel.busy {
+                "正在启动…"
+            } else if !panel.note.is_empty() {
+                &panel.note
+            } else if panel.connected {
+                "已连接"
+            } else {
+                "等待连接"
+            }
+        } else {
+            setting.state_label(confirmed)
+        };
         if let Some(on) = confirmed.filter(|_| can_write || pending.is_some()) {
             field
                 .toggle(on)

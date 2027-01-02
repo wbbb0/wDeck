@@ -59,7 +59,7 @@ def exercise(app, pages, output, tmp):
                 waiting(link, False)
             expect(link, 2, "quick.remote", "false")
             navigate(link, "down", "a", "down", "a")
-            expect(link, 2, "remote.network", "1")
+            expect(link, 2, "remote.network", "45-1")
             send(link, {"Theme": {"light": True, "reduced": True}})
             send(link, {"Page": dict(pages["detail"], revision=3)})
             shot(output, role + "-light")
@@ -88,9 +88,10 @@ def exercise(app, pages, output, tmp):
                           for f in starting["fields"] if f["key"] not in ("remote.network", "remote.refresh")]
     with client(app, "shell", tmp, page=starting) as (link, _):
         link.settimeout(5)
-        navigate(link, "down", "a", "down", "a")
-        expect(link, 1, "remote.speed", "2")
+        navigate(link, "down", "a", "down")
         send(link, {"Page": dict(pages["popup"], revision=2)})
+        navigate(link, "a")
+        expect(link, 2, "remote.speed", "2")
         navigate(link, "b")
         command(link, "Back")
 

@@ -124,7 +124,9 @@ fn accept(live: &Arc<Live>, endpoint: Arc<Endpoint>) {
             Err(e)
                 if matches!(
                     e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
                 ) =>
             {
                 continue

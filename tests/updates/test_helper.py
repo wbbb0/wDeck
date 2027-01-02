@@ -270,11 +270,14 @@ class Service(Isolated):
         self.assertEqual(subprocess.Popen.call_count, 1)
         self.assertEqual(self.power.call_count, 2)
 
-    def invoke(self, request):
+    def invoke(self, request, action="install"):
         stream = io.BytesIO(json.dumps(request).encode())
-        with patch.object(os, "geteuid", return_value=0), patch.object(os, "umask"), \
+        # Only main's privilege gate is mocked. File ownership checks use the
+        # real fixture owner, including for unprivileged CI runs.
+        owner = os.geteuid()
+        with patch.object(os, "geteuid", side_effect=[0] + [owner] * 32), patch.object(os, "umask"), \
                 patch.dict(os.environ, PKEXEC_UID="1000"), patch.object(sys, "stdin", Mock(buffer=stream)), \
-                patch.object(sys, "argv", ["helper", "install"]), patch("builtins.print") as output:
+                patch.object(sys, "argv", ["helper", action]), patch("builtins.print") as output:
             self.assertEqual(helper.main(), 0)
         return json.loads(output.call_args.args[0])
 
@@ -329,14 +332,17 @@ class Service(Isolated):
     def test_timeout_after_fast_completion_returns_matching_receipt(self):
         def timeout(*args, **kwargs):
             if args[1] == "start":
-                self.assertEqual(helper.worker(), 0)
+                # Simulate an older worker which did not take the claim lock.
+                pending = self.root / "request"
+                helper.report(json.loads(pending.read_bytes()), "done", 100)
+                pending.unlink()
                 raise helper.Refused("failed")
             return self.command(*args, **kwargs)
 
         self.capture.side_effect = timeout
         self.assertTrue(self.invoke(INSTALL)["accepted"])
         self.assertEqual(json.loads(self.status.read_bytes())["state"], "done")
-        self.assertEqual(subprocess.Popen.call_count, 1)
+        subprocess.Popen.assert_not_called()
 
     def test_stopped_before_claim_preserves_interruption_for_recheck(self):
         def timeout(*args, **kwargs):
@@ -346,11 +352,119 @@ class Service(Isolated):
             return self.command(*args, **kwargs)
 
         self.capture.side_effect = timeout
-        self.assertTrue(self.invoke(INSTALL)["accepted"])
+        self.assertEqual(self.invoke(INSTALL), {"error": "unconfirmed"})
+        with patch.object(time, "monotonic", return_value=float("inf")):
+            self.assertTrue(self.invoke(INSTALL)["accepted"])
         self.assertTrue(self.invoke(INSTALL)["accepted"])
         self.assertFalse((self.root / "request").exists())
         self.assertEqual(json.loads(self.status.read_bytes())["error"], "interrupted")
         subprocess.Popen.assert_not_called()
+
+    def orphan(self):
+        publish = helper.publish
+
+        def crash(*args, **kwargs):
+            publish(*args, **kwargs)
+            raise SystemExit()
+
+        with patch.object(helper, "publish", side_effect=crash), self.assertRaises(SystemExit):
+            self.invoke(INSTALL)
+        self.assertNotIn("start", [call.args[1] for call in self.capture.call_args_list])
+        return self.root / "request"
+
+    def test_orphan_only_reconciled_for_current_owner_after_expiry(self):
+        path = self.orphan()
+        raw = path.read_bytes()
+        request = dict(id=BASE["id"])
+        self.assertEqual(self.invoke(request, "--reconcile"), dict(error="busy"))
+        self.assertEqual(self.invoke(INSTALL, "--reconcile"), dict(error="invalid"))
+        with patch.object(time, "monotonic", return_value=json.loads(raw)["expires"] + 1):
+            self.assertEqual(self.invoke(dict(id="b" * 32), "--reconcile"), dict(error="busy"))
+            with self.assertRaisesRegex(helper.Refused, "busy"):
+                helper.submit("--reconcile", request, "1001")
+            with (self.root / "lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(self.invoke(request, "--reconcile"), dict(error="busy"))
+            for change in (dict(Job="23"), dict(ControlPID="8"), dict(MainPID="43"),
+                           dict(ActiveState="activating"), dict(SubState="stop-post")):
+                with patch.dict(self.state, change):
+                    self.assertEqual(self.invoke(request, "--reconcile"), dict(error="busy"))
+            with patch.object(helper, "require_idle", side_effect=helper.Refused("busy")):
+                self.assertEqual(self.invoke(request, "--reconcile"), dict(error="busy"))
+            self.status.write_bytes(b'{"state":"running"}')
+            self.assertEqual(self.invoke(request, "--reconcile"), dict(error="busy"))
+            self.status.unlink()
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(self.invoke(request, "--reconcile"), dict(request, reconciled=True))
+        self.assertFalse(path.exists())
+        self.assertEqual(json.loads(self.status.read_bytes())["error"], "interrupted")
+        self.assertTrue(self.invoke(INSTALL)["accepted"])
+        self.assertNotIn("start", [call.args[1] for call in self.capture.call_args_list])
+        subprocess.Popen.assert_not_called()
+
+    def test_maintenance_can_retire_verified_legacy_request_without_executing_it(self):
+        path = self.orphan()
+        old = json.loads(path.read_bytes())
+        del old["target"], old["request"]["id"]
+        path.write_text(json.dumps(old))
+        with self.assertRaises(helper.Refused):
+            helper.worker()
+        with patch.object(time, "monotonic", return_value=old["expires"] + 1):
+            with (self.root / "lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                helper.require_maintenance(STOPPED, self.root)
+        self.assertFalse(path.exists())
+        result = json.loads(self.status.read_bytes())
+        self.assertEqual(result["target"], TARGET)
+        self.assertEqual(result["error"], "interrupted")
+        subprocess.Popen.assert_not_called()
+
+    def test_new_operation_does_not_silently_replace_orphan(self):
+        path = self.orphan()
+        original = json.loads(path.read_bytes())
+        with patch.object(time, "monotonic", return_value=original["expires"] + 1):
+            for invalid in (dict(expires="1"), dict(target=ACTIVE), dict(extra="untrusted")):
+                path.write_text(json.dumps(dict(original, **invalid)))
+                self.assertEqual(self.invoke(self.fresh()), dict(error="busy"))
+                self.assertTrue(path.exists())
+                self.assertFalse(self.status.exists())
+            path.write_text(json.dumps(original))
+            self.assertEqual(self.invoke(self.fresh()), dict(error="busy"))
+        self.assertFalse(path.exists())
+        self.assertEqual(json.loads(self.status.read_bytes())["id"], BASE["id"])
+        subprocess.Popen.assert_not_called()
+        self.assertEqual(self.perform()["state"], "done")
+
+    def test_only_trusted_default_dropin_allowed_at_both_entry_points(self):
+        default = str(helper.VENDOR_DROP)
+        real = Path.lstat
+        with patch.object(Path, "lstat", autospec=True) as inspect:
+            def view(path):
+                if path != helper.VENDOR_DROP and path not in helper.VENDOR_DROP.parents:
+                    return real(path)
+                return Mock(st_mode=0o100644 if path == helper.VENDOR_DROP else 0o40755,
+                            st_uid=0, st_size=128)
+
+            inspect.side_effect = view
+            self.assertTrue(helper.trusted_dropins(default))
+            for bad in (dict(st_uid=1000), dict(st_mode=0o100666), dict(st_size=0), dict(st_mode=0o120777)):
+                invalid = view(helper.VENDOR_DROP)
+                for key, value in bad.items():
+                    setattr(invalid, key, value)
+                inspect.side_effect = lambda path: invalid if path == helper.VENDOR_DROP else view(path)
+                self.assertFalse(helper.trusted_dropins(default))
+            inspect.side_effect = view
+            for drops in (default, default + " /etc/unknown.conf"):
+                self.state["DropInPaths"] = drops
+                with patch.object(installer, "systemctl", return_value=properties(self.state).encode()):
+                    if drops == default:
+                        self.assertEqual(helper.unit_state(), self.state)
+                        self.assertEqual(installer.require_maintenance(vars(helper), base=self.root), self.state)
+                    else:
+                        with self.assertRaises(helper.Refused):
+                            helper.unit_state()
+                        with self.assertRaises(RuntimeError):
+                            installer.require_maintenance(vars(helper), base=self.root)
 
     def test_killed_after_vendor_exit_cannot_be_attributed_from_external_state(self):
         self.invoke(INSTALL)
@@ -532,22 +646,99 @@ class Installation(Isolated):
             with self.assertRaisesRegex(RuntimeError, "busy"):
                 installer.require_maintenance(vars(helper), unit, self.root)
 
+    @unittest.skipUnless(os.geteuid() == 0, "trusted root ownership fixture")
     def test_rollback_on_reload_failure(self):
-        self.reload.side_effect = [self.reload.return_value] * 2 + [RuntimeError("reload"), b""]
+        self.reload.side_effect = [self.reload.return_value] * 2 + [
+            RuntimeError("reload"), self.reload.return_value, b""]
         with self.assertRaises(RuntimeError):
             installer.change(True, self.data, vars(helper))
         self.assertEqual(list(self.root.iterdir()), [])
         self.assertEqual(self.reload.call_args.args, ("daemon-reload",))
 
+    @unittest.skipUnless(os.geteuid() == 0, "trusted root ownership fixture")
     def test_vendor_activity_before_reload_restores_files_without_reloading(self):
-        self.idle.side_effect = [None, helper.Refused("busy")]
+        self.idle.side_effect = [None, helper.Refused("busy"), None]
         with self.assertRaisesRegex(RuntimeError, "busy"):
             installer.change(True, self.data, vars(helper))
         self.assertEqual(list(self.root.iterdir()), [])
         self.assertNotIn(("daemon-reload",), [call.args for call in self.reload.call_args_list])
 
+    def unit_state(self, *args):
+        if args[0] == "show" and installer.UNIT.exists():
+            return properties(dict(STOPPED, FragmentPath=str(installer.UNIT))).encode()
+        return self.reload.return_value
+
+    @unittest.skipUnless(os.geteuid() == 0, "trusted root ownership fixture")
+    def test_files_changed_during_maintenance_are_preserved(self):
+        def competing_install():
+            installer.HELPER.write_bytes(b"another installer")
+            installer.HELPER.chmod(0o755)
+
+        self.reload.side_effect = self.unit_state
+        self.idle.side_effect = competing_install
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            installer.change(True, self.data, vars(helper))
+        self.assertEqual(installer.HELPER.read_bytes(), b"another installer")
+        self.assertFalse(installer.UNIT.exists())
+        installer.HELPER.unlink()
+        self.idle.side_effect = None
+        installer.change(True, self.data, vars(helper))
+        with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as temp:
+            temp.write(installer.POLICY)
+        copy = Path(temp.name)
+        copy.chmod(0o644)
+        self.idle.side_effect = lambda: copy.replace(installer.RULE)
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            installer.change(False, self.data, vars(helper))
+        self.assertEqual(installer.RULE.read_bytes(), installer.POLICY)
+
+    def test_atomic_add_refuses_a_racing_file(self):
+        link = os.link
+
+        def race(source, target):
+            target.write_bytes(b"another installer")
+            return link(source, target)
+
+        with patch.object(os, "link", side_effect=race), self.assertRaises(FileExistsError):
+            installer.change(True, self.data, vars(helper))
+        self.assertEqual(installer.HELPER.read_bytes(), b"another installer")
+
+    @unittest.skipUnless(os.geteuid() == 0, "trusted root ownership fixture")
+    def test_reload_must_confirm_unit_and_restored_files(self):
+        for state in (self.reload.return_value, properties(dict(STOPPED, FragmentPath=str(installer.UNIT),
+                                                               DropInPaths="/etc/foreign")).encode()):
+            self.reload.side_effect = [self.reload.return_value] * 2 + [b"", state, self.reload.return_value, b""]
+            with self.assertRaises(RuntimeError):
+                installer.change(True, self.data, vars(helper))
+            self.assertEqual(list(self.root.iterdir()), [])
+
+    @unittest.skipUnless(os.geteuid() == 0, "trusted root ownership fixture")
+    def test_late_job_blocks_even_compensating_writes(self):
+        busy = properties(dict(STOPPED, FragmentPath=str(installer.UNIT), Job="42")).encode()
+        self.reload.side_effect = [self.reload.return_value] * 2 + [b"", busy, busy]
+        with self.assertRaisesRegex(RuntimeError, "rollback blocked"):
+            installer.change(True, self.data, vars(helper))
+        self.assertEqual(installer.HELPER.read_bytes(), self.data)
+        self.assertEqual(installer.UNIT.read_bytes(), installer.SERVICE)
+        self.assertEqual(installer.RULE.read_bytes(), installer.POLICY)
+
+    @unittest.skipUnless(os.geteuid() == 0, "trusted root ownership fixture")
+    def test_compensation_never_removes_external_replacement(self):
+        def replace_on_reload(*args):
+            if args[0] == "daemon-reload":
+                installer.HELPER.write_bytes(b"external change")
+            return self.unit_state(*args)
+
+        self.reload.side_effect = replace_on_reload
+        with self.assertRaisesRegex(RuntimeError, "incomplete rollback"):
+            installer.change(True, self.data, vars(helper))
+        self.assertEqual(installer.HELPER.read_bytes(), b"external change")
+        self.assertFalse(installer.RULE.exists())
+        self.assertFalse(installer.UNIT.exists())
+
     @unittest.skipUnless(os.geteuid() == 0, "trusted root ownership fixture")
     def test_idempotent_install_and_guarded_removal(self):
+        self.reload.side_effect = self.unit_state
         installer.change(True, self.data, vars(helper))
         installer.change(True, self.data, vars(helper))
         installer.RULE.write_bytes(b"changed\n")

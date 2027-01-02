@@ -966,6 +966,7 @@ impl Context {
         }
         if let Some(page) = &mut p {
             self.prepare_sidebar_page(page);
+            self.map_focus.receive_library(page);
         }
         let same = self
             .remote
@@ -2199,6 +2200,7 @@ impl Runtime {
         let full = c.underlay.is_some() || c.remote.as_ref().is_some_and(|p| !p.page.dialog());
         let editor = c.underlay.as_ref().or(c.remote.as_ref()).is_some_and(|p| {
             p.page.device_map.is_some()
+                || p.page.layout_library.is_some()
                 || p.order.is_some()
                 || matches!(
                     p.page.id.as_str(),
@@ -2301,6 +2303,8 @@ impl Runtime {
             } else {
                 hint_rows(&[(Nav::B, "取消"), (Nav::A, "选择")])
             });
+        } else if c.layout_rail_focused() && !dialog {
+            footer = Some(c.layout_hints());
         } else if map_visible && !dialog {
             footer = Some(c.map_hints());
         } else if let Some((p, order)) = c.panel().and_then(|p| p.order.as_ref().map(|o| (p, o))) {
@@ -2392,10 +2396,11 @@ impl Runtime {
                         add(hint(Nav::B, "退出调整", Emphasis::Normal, false));
                     }
                 }
-                if p.page.capacity.is_some() {
+                if p.page.capacity.is_some() || p.page.layout_library.is_some() {
                     if let Some(field) = p.field() {
                         let caption = match field.control {
                             Control::Choice { .. } => Some("选择"),
+                            Control::Toggle(_) if p.page.layout_library.is_some() => Some("切换"),
                             Control::Link | Control::Menu => Some("打开"),
                             Control::Action => Some("执行"),
                             _ => None,

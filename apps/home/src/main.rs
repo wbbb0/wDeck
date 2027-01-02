@@ -78,7 +78,7 @@ impl Default for Home {
         let system = Panel::new(
             Page::new("system", "系统").style(Style::Tiles).fields([
                 Field::new("layouts", "按键布局管理")
-                    .note("默认布局、游戏绑定与按键测试")
+                    .note("默认布局、按键预设与摇杆速度")
                     .glyph("gamepad"),
                 Field::new("updates", "更新")
                     .note("Armada、Steam 与运行器")

@@ -3,8 +3,11 @@ import { PocketFrame, PocketFront, HandheldFront, AllyCase, ControllerFront, Top
 import { MapKey, MapTap, PhysicalKey, DirectionBacking, KeyTag } from "device-keys.slint";
 
 export struct MapFace { id: string, label: string, }
+export struct MapBinding { label: string, value: string, inherited: bool, }
 
 export struct MapData {
+    preset: string,
+    summary: [MapBinding],
     faces: [MapFace],
     aspect: float,
     can-layer: bool,
@@ -202,8 +205,44 @@ component MapSwitch inherits Rectangle {
     }
 }
 
+component PresetSummary inherits Rectangle {
+    in property <MapData> data;
+    private property <length> gap: 28 * Palette.u;
+    private property <length> row-height: 31 * Palette.u;
+    private property <int> capacity: max(0, floor(self.height / row-height)) * 2;
+    for entry[i] in root.data.summary : Rectangle {
+        visible: i < root.capacity;
+        width: (root.width - root.gap) / 2;
+        height: root.row-height;
+        x: mod(i, 2) * (self.width + root.gap);
+        y: floor(i / 2) * self.height;
+        Rectangle { height: max(1px, 0.75 * Palette.u); y: 0px; background: Palette.line; }
+        Label {
+            x: 0px; width: 63 * Palette.u;
+            text: entry.label;
+            color: root.data.fn-layer && !entry.inherited ? Palette.accent-ink : Palette.subtle;
+            font-size: 14 * Palette.u;
+            font-weight: 650;
+        }
+        Label {
+            x: 65 * Palette.u;
+            width: max(0px, parent.width - self.x - (inherited.visible ? inherited.width : 0px));
+            text: entry.value; font-size: 15 * Palette.u; font-weight: 600;
+        }
+        inherited := Label {
+            visible: root.data.fn-layer && entry.inherited;
+            x: parent.width - self.width;
+            width: 38 * Palette.u;
+            horizontal-alignment: right;
+            text: "继承"; font-size: 12.5 * Palette.u; color: Palette.subtle;
+        }
+    }
+}
+
 export component DeviceMapView inherits Rectangle {
     in property <MapData> data;
+    in property <float> progress;
+    in property <length> rail-width;
     in property <bool> interactive;
     callback click(string);
     private property <bool> pocket: data.body == "pocket";
@@ -216,16 +255,43 @@ export component DeviceMapView inherits Rectangle {
     private property <length> inset: min(32 * Palette.u, self.width * 0.038);
     private property <length> gap: min(24 * Palette.u, self.width * 0.04);
     private property <length> stage: max(0px, (self.width - 2 * inset - gap) * 0.638);
+    private property <bool> editing: interactive && progress == 1;
+    private property <float> details: max(0, progress * 2 - 1);
+    private property <float> summary: max(0, 1 - progress * 2);
+    private property <float> crop: pocket && !top ? PocketFrame.cropped : 0;
+    private property <float> ratio: max(0.01, data.aspect * (1 - crop));
+    private property <length> edit-width: max(0px, min(stage / (pocket && !top ? 1.35 : 1),
+            (self.height - toolbar - 22 * unit) / ratio));
+    // Size the device first. Only the space below the visible bezel belongs to the rows.
+    private property <length> preview-width: max(0px, min((self.width - rail-width) * 0.6,
+            (self.height - toolbar) * 0.60 / ratio, edit-width * 0.80));
+    private property <length> preview-top: toolbar + 8 * unit;
 
     clip: true;
+    if root.summary > 0 : Label {
+        x: root.rail-width + root.inset;
+        y: 10 * root.unit; height: 36 * root.unit;
+        width: max(0px, root.width - self.x - root.inset - 198 * root.unit);
+        text: root.data.preset; font-size: 22 * Palette.u; font-weight: 700;
+        opacity: root.summary;
+    }
+    if root.summary > 0 : PresetSummary {
+        x: root.rail-width + root.inset;
+        width: max(0px, root.width - self.x - root.inset);
+        y: machine.y + machine.height + 14 * Palette.u;
+        height: max(0px, root.height - self.y - 9 * Palette.u);
+        data: root.data; opacity: root.summary;
+    }
     faces := MapSwitch {
+        visible: root.details > 0; opacity: root.details;
         x: root.inset; y: 10 * root.unit; unit: root.unit;
         choices: root.data.faces; current: root.data.view;
         prefix: "map-face:"; shortcut: "LB";
-        context: root.data.context; interactive: root.interactive;
+        context: root.data.context; interactive: root.editing;
         activated(action) => { root.click(action); }
     }
-    if root.data.note != "" : Label {
+    if root.data.note != "" && root.details > 0 : Label {
+        opacity: root.details;
         x: faces.x + faces.width + 10 * root.unit;
         width: max(0px, parent.width - 2 * self.x);
         y: faces.y; height: faces.height;
@@ -241,12 +307,13 @@ export component DeviceMapView inherits Rectangle {
         activated(action) => { root.click(action); }
     }
     machine := Rectangle {
-        private property <float> crop: root.pocket && !root.top ? PocketFrame.cropped : 0;
-        x: root.inset + (root.stage - self.width) / 2;
-        y: root.toolbar + (root.height - root.toolbar - self.height * (1 + crop)) / 2
-            - (root.pocket && root.top ? self.height * 0.23 : 0px);
-        width: max(0px, min(root.stage / (root.pocket && !root.top ? 1.35 : 1),
-            (root.height - root.toolbar - 22 * root.unit) / (root.data.aspect * (1 - crop))));
+        private property <length> edit-top: root.toolbar + (root.height - root.toolbar
+            - root.edit-width * root.ratio) / 2
+            - (root.pocket && root.top ? root.edit-width * root.data.aspect * 0.23 : 0px);
+        x: ((root.rail-width + root.width) * (1 - root.progress)
+            + (2 * root.inset + root.stage) * root.progress - self.width) / 2;
+        y: root.preview-top * (1 - root.progress) + self.edit-top * root.progress - self.height * root.crop;
+        width: root.preview-width * (1 - root.progress) + root.edit-width * root.progress;
         height: self.width * root.data.aspect;
 
         if root.top : TopCase { pocket: root.pocket; handheld: root.odin || root.ally; }
@@ -269,24 +336,26 @@ export component DeviceMapView inherits Rectangle {
                 machine-height: machine.height;
                 transform-rotation: key.shape == "paddle" ? (key.x < 0.5 ? 12deg : -12deg) : 0deg;
                 context: root.data.context;
-                interactive: root.interactive;
+                interactive: root.editing;
                 activated(action) => { root.click(action); }
             }
         }
         for key in root.data.keys : Rectangle {
-            if key.cw > 0 && !key.locked : KeyTag {
+            if root.details > 0 && key.cw > 0 && !key.locked : KeyTag {
+                opacity: root.details;
                 key: key; mw: machine.width; mh: machine.height;
-                context: root.data.context; interactive: root.interactive;
+                context: root.data.context; interactive: root.editing;
                 activated(action) => { root.click(action); }
             }
         }
     }
     BindingPreview {
+        visible: root.details > 0; opacity: root.details;
         y: root.toolbar; height: root.height - root.toolbar;
-        x: root.inset + root.stage + root.gap;
-        width: max(0px, root.width - self.x - root.inset);
+        x: max(root.inset + root.stage, machine.x + machine.width) + root.gap;
+        width: max(0px, root.width - 2 * root.inset - root.stage - root.gap);
         data: root.data;
-        interactive: root.interactive;
+        interactive: root.editing;
         activated(action) => { root.click(action); }
     }
 }

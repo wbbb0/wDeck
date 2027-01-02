@@ -3,7 +3,9 @@
 use super::*;
 
 mod geometry;
+mod library;
 use geometry::{parts, Face, Part};
+use library::LayoutRail;
 
 #[cfg(test)]
 mod tests;
@@ -13,6 +15,7 @@ pub(super) struct MapFocus {
     face: Face,
     remembered: [String; 3],
     device: DeviceKind,
+    library: Option<Box<LayoutRail>>,
 }
 
 impl MapFocus {
@@ -170,35 +173,73 @@ impl Context {
     }
 
     pub(super) fn render_device_map(&mut self) -> bool {
-        let panel = self
-            .underlay
-            .as_mut()
-            .or(self.remote.as_mut())
-            .filter(|p| p.page.device_map.is_some());
-        self.w.set_map_visible(panel.is_some());
-        let Some(panel) = panel else { return false };
+        let Some(panel) = self.underlay.as_mut().or(self.remote.as_mut()) else {
+            self.w.set_map_linked(false);
+            self.w.set_map_visible(false);
+            self.w.set_map_library(false);
+            return false;
+        };
         let page = &panel.page;
-        let map = page.device_map.as_ref().unwrap();
-        if self.map_focus.device != map.device {
+        let preview = page.layout_library.as_ref().and_then(|library| {
+            let rail = self.map_focus.library.as_ref()?;
+            Some((
+                library,
+                rail.selected(library)?,
+                SharedString::from(rail.rows.field()?.label.as_str()),
+                rail.permitted.contains("layout.layer"),
+            ))
+        });
+        if preview.is_none() && page.device_map.is_none() {
+            self.w.set_map_linked(false);
+            self.w.set_map_visible(false);
+            self.w.set_map_library(page.layout_library.is_some());
+            return false;
+        }
+        // Sample the lazy Slint binding even on a static library frame, so
+        // an immediate input after a page change sees the in-flight stage.
+        let _ = self.w.get_map_stage();
+        let previous = self.w.get_map_data();
+        if !self.w.get_map_visible() {
+            self.w.set_map_linked(false);
+        } else if self.w.get_map_library() != preview.is_some() {
+            self.w.set_map_linked(true);
+        }
+        self.w.set_map_library(page.layout_library.is_some());
+        self.w.set_map_visible(true);
+        let (device, fn_layer, can_layer) = if let Some((library, _, _, can_layer)) = &preview {
+            (library.device, library.fn_layer, *can_layer)
+        } else {
+            let map = page.device_map.as_ref().unwrap();
+            (
+                map.device,
+                map.fn_layer,
+                page.field("layout.layer").is_some_and(|f| f.checked("")),
+            )
+        };
+        if self.map_focus.device != device {
             self.map_focus = MapFocus {
-                device: map.device,
+                device,
                 ..Default::default()
             };
         }
-        if self.map_focus.current(page).is_none() {
+        if preview.is_none() && self.map_focus.current(page).is_none() {
             self.map_focus.cycle(page)
         }
         let face = self.map_focus.face;
-        let current = self.map_focus.current(page);
+        let current = if preview.is_none() {
+            self.map_focus.current(page)
+        } else {
+            None
+        };
         let mut data = MapData {
-            body: match map.device {
+            body: match device {
                 DeviceKind::PocketDs => "pocket",
                 DeviceKind::Odin3 => "odin",
                 DeviceKind::Ally => "ally",
                 DeviceKind::Generic => "controller",
             }
             .into(),
-            device: match map.device {
+            device: match device {
                 DeviceKind::PocketDs => "Pocket DS",
                 DeviceKind::Odin3 => "Odin 3",
                 DeviceKind::Ally => "ROG Ally 系列",
@@ -206,27 +247,35 @@ impl Context {
             }
             .into(),
             view: face.id().into(),
-            aspect: face.aspect(map.device),
-            picking: page.field("layout.options").is_none(),
-            can_layer: page.field("layout.layer").is_some_and(|f| f.checked("")),
-            fn_layer: map.fn_layer,
-            layer: if map.fn_layer { "Fn 层" } else { "基础层" }.into(),
-            other_layer: if map.fn_layer { "基础层" } else { "Fn 层" }.into(),
+            aspect: face.aspect(device),
+            picking: preview.is_none() && page.field("layout.options").is_none(),
+            can_layer,
+            fn_layer,
+            layer: if fn_layer { "Fn 层" } else { "基础层" }.into(),
+            other_layer: if fn_layer { "基础层" } else { "Fn 层" }.into(),
             context: self.w.get_footer_context(),
             note: page.note.as_str().into(),
-            ..Default::default()
+            ..previous
         };
-        let faces = Face::ALL
-            .into_iter()
-            .filter(|&f| self.map_focus.selectable(page, f).next().is_some())
-            .map(|f| MapFace {
-                id: f.id().into(),
-                label: f.name().into(),
-            })
-            .collect();
-        data.faces = self.w.get_map_data().faces;
-        sync_rows(data.faces.clone(), faces, |rows| data.faces = rows);
-        let keys = parts(map.device, face)
+        if let Some((_, preset, name, _)) = preview {
+            data.preset = name;
+            sync_rows(
+                data.summary.clone(),
+                library::summary(device, preset),
+                |rows| data.summary = rows,
+            );
+        } else {
+            let faces = Face::ALL
+                .into_iter()
+                .filter(|&f| self.map_focus.selectable(page, f).next().is_some())
+                .map(|f| MapFace {
+                    id: f.id().into(),
+                    label: f.name().into(),
+                })
+                .collect();
+            sync_rows(data.faces.clone(), faces, |rows| data.faces = rows);
+        }
+        let keys = parts(device, face)
             .map(|p| {
                 let selected = current.is_some_and(|c| c.id == p.id);
                 if selected {
@@ -236,13 +285,13 @@ impl Context {
                     data.title = p.title.unwrap_or(&field.label).into();
                     data.badge = p.label.into();
                     data.value = field.value.as_str().into();
-                    data.other = if !map.fn_layer && item.inherited {
+                    data.other = if !fn_layer && item.inherited {
                         "继承"
                     } else {
                         &item.other
                     }
                     .into();
-                    data.inherited = map.fn_layer && item.inherited;
+                    data.inherited = fn_layer && item.inherited;
                     data.reset = !item.reset.is_empty()
                         && page.field(&item.reset).is_some_and(|f| f.checked(""));
                 }
@@ -259,17 +308,17 @@ impl Context {
                     y: p.y,
                     w: p.w,
                     h: p.h,
-                    locked: p.item(page).is_none(),
+                    locked: p.id.is_empty() || page.device_map.is_some() && p.item(page).is_none(),
                     selected,
                 }
             })
             .collect();
-        data.keys = self.w.get_map_data().keys;
         sync_rows(data.keys.clone(), keys, |rows| data.keys = rows);
         self.w.set_map_data(data);
         self.w.set_page(true);
         self.w.set_data(SheetData {
             title: page.title.as_str().into(),
+            back_label: panel.header_back().into(),
             ..Default::default()
         });
         if let Some(part) = current {

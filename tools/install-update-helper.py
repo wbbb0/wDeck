@@ -110,7 +110,23 @@ def systemctl(*args):
                           stdout=subprocess.PIPE, env={"PATH": "/usr/sbin:/usr/bin"}).stdout.strip()
 
 
-def change(install, helper):
+def require_maintenance(api, unit=None, base=None):
+    unit = UNIT if unit is None else unit
+    base = RUNTIME if base is None else base
+    raw = systemctl("show", "--all", unit.name, "-pActiveState", "-pSubState", "-pJob",
+                    "-pControlPID", "-pMainPID", "-pLoadState", "-pFragmentPath", "-pDropInPaths")
+    try:
+        state = api["unique_fields"]([line.split("=", 1) for line in raw.decode().splitlines()])
+        check(state.get("LoadState") in ("loaded", "not-found") and state.get("DropInPaths") == ""
+              and state.get("FragmentPath") == (str(unit) if state["LoadState"] == "loaded" else ""),
+              "unexpected update service")
+        api["require_maintenance"](state, base)
+        return state
+    except (api["Refused"], ValueError):
+        raise RuntimeError("update service busy or unconfirmed") from None
+
+
+def change(install, helper, api):
     # Removal needs the same reviewed source and digest. A different existing
     # version must be explicitly removed with its original installer first.
     files = [(HELPER, helper, 0o755), (UNIT, SERVICE, 0o644), (RULE, POLICY, 0o644)]
@@ -123,16 +139,22 @@ def change(install, helper):
         new = data if install else None
         if previous != new:
             changes.append((path, previous, new, mode))
+    require_maintenance(api)
     done = []
+    reloading = False
     try:
         for path, previous, data, mode in changes:
             put(path, data, mode)
             done.append((path, previous, mode))
+        if done:
+            require_maintenance(api)
+        reloading = True
         systemctl("daemon-reload")
     except Exception:
         for path, data, mode in reversed(done):
             put(path, data, mode)
-        systemctl("daemon-reload")
+        if reloading:
+            systemctl("daemon-reload")
         raise
 
 
@@ -149,10 +171,11 @@ def main():
     os.umask(0o077)
     with (RUNTIME / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        state = systemctl("show", UNIT.name, "-p", "ActiveState", "--value")
-        check(state in (b"inactive", b"failed") and not (RUNTIME / "request").exists(),
-              "update service busy or pending")
-        change(args.operation == "install", data)
+        # Use only the bytes already verified against the administrator's
+        # digest. The installed copy may be missing or have been modified.
+        api = {"__name__": "update_helper"}
+        exec(compile(data, "<wDeck update helper>", "exec"), api)
+        change(args.operation == "install", data, api)
     print("wDeck update helper " + args.operation + " complete")
 
 

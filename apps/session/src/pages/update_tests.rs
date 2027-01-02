@@ -423,6 +423,7 @@ fn pending_armada() -> wdeck_device::armada::Local {
         helper: wdeck_device::armada::Service {
             registration: wdeck_device::armada::Registration::Enabled,
             health: wdeck_device::armada::Health::Ready,
+            desktop_available: false,
         },
         checksum: "ostree-A".into(),
         pending_checksum: Some("ostree-B".into()),

@@ -66,7 +66,26 @@ impl Core {
 
     pub(in crate::pages) fn confirm_armada_reboot(&mut self) -> Result<()> {
         if self.armada_reviewed() && !self.updater.reboot_check.reading() {
+            let review = self
+                .pages
+                .permits
+                .get(&UPDATES)
+                .and_then(|p| p.power.clone());
+            if review.is_none() {
+                return self.render_page(UPDATES);
+            }
             self.check_armada(Phase::Confirm)?;
+            // Revoke the action while waiting. Keep only the already-reviewed
+            // application list for the ordinary power path to recheck.
+            self.updater.reboot_check.reviewed = None;
+            self.render_page(UPDATES)?;
+            if let (Some(check), Some(permit)) = (
+                &mut self.updater.reboot_check.reading,
+                self.pages.permits.get_mut(&UPDATES),
+            ) {
+                check.revision = permit.wire.revision;
+                permit.power = review;
+            }
         }
         Ok(())
     }

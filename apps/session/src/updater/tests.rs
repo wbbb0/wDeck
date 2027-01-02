@@ -535,6 +535,7 @@ fn system_fixture() -> os::Local {
         helper: os::Service {
             registration: os::Registration::Enabled,
             health: os::Health::Ready,
+            desktop_available: false,
         },
         checksum: "source".into(),
         boot_id: Some("boot".into()),
@@ -1080,4 +1081,21 @@ fn external_vendor_work_has_no_local_receipt_and_ends_with_a_read_only_probe() {
     ));
     assert!(!c.active() && c.next_job.is_none());
     assert!(c.prefs.deployment.is_none());
+}
+
+#[test]
+fn an_unclaimed_request_gets_one_delayed_reconciliation_and_no_resubmit() {
+    let db = journal();
+    let mut c = Center::for_platform(&db, true, true);
+    let proposal = transaction_proposal("channel");
+    let intent = jobs::Pending::new(&proposal).unwrap();
+    assert!(c.record(&db, Some(intent)));
+    c.observe_job(0, Ok(None), jobs::Activity::Unclaimed);
+    let now = Instant::now();
+    assert!(!c.handoff.due(now + Duration::from_secs(25)));
+    assert!(c.handoff.due(now + Duration::from_secs(26)));
+    assert!(!c.handoff.due(now + Duration::from_secs(60)));
+    c.observe_job(0, Ok(None), jobs::Activity::Unclaimed);
+    assert!(c.armada_locked() && !c.active());
+    assert!(!c.proposal_current(&proposal));
 }

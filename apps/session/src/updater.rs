@@ -729,7 +729,10 @@ impl Center {
                         format!("正在下载并安装 · {p}%")
                     }),
                 },
-                _ => "正在启动更新".into(),
+                _ if self.expected.as_ref().is_some_and(|p| p.acknowledged) => {
+                    "系统更新请求已受理".into()
+                }
+                _ => "正在核实更新请求".into(),
             });
         }
         None
@@ -898,7 +901,7 @@ impl Center {
             self.refresh_cached_routes();
         }
     }
-    fn proposal_current(&self, proposal: &Proposal) -> bool {
+    pub(crate) fn proposal_current(&self, proposal: &Proposal) -> bool {
         if !self.writable
             || self.system_busy()
             || self.system.local.as_ref() != Some(&proposal.local)
@@ -1294,10 +1297,20 @@ impl Core {
                         Ok(receipt) => {
                             u.prefs.system = None;
                             u.missed_boot = None;
-                            save = true;
                             if receipt == os::Receipt::Unconfirmed {
                                 u.job_error = jobs::UNKNOWN.into();
                                 notice = Some((true, u.job_error.clone()));
+                                save = true;
+                            } else if let Some(pending) = &mut u.expected {
+                                pending.acknowledged = true;
+                                // A failed acknowledgment write must not retire the
+                                // original intent or stop tracking the active worker.
+                                if !db::save_preference(&self.db, jobs::JOURNAL, &u.expected)
+                                    .unwrap_or(false)
+                                {
+                                    u.job_error = jobs::UNKNOWN.into();
+                                }
+                                save = true;
                             }
                         }
                         Err(error) => {

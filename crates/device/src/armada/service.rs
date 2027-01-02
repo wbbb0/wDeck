@@ -40,6 +40,9 @@ pub enum Health {
 pub struct Service {
     pub registration: Registration,
     pub health: Health,
+    /// Fixed desktop entries were verified. This is not evidence of an
+    /// operable GUI inside the handheld session.
+    pub desktop_available: bool,
 }
 impl Service {
     pub fn ready(self) -> bool {
@@ -138,6 +141,61 @@ fn bounded(path: &Path) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(4097).read_to_end(&mut bytes).ok()?;
     (1..=4096).contains(&bytes.len()).then_some(bytes)
+}
+
+fn desktop_entry(raw: &[u8], expected: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    let mut main = false;
+    let mut seen = false;
+    let mut command = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            main = line == "[Desktop Entry]";
+            if main && seen {
+                return false;
+            }
+            seen |= main;
+        } else if main {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key.trim() {
+                "Exec" if command.replace(value.trim()).is_some() => return false,
+                "Hidden" | "NoDisplay" if value.trim().eq_ignore_ascii_case("true") => {
+                    return false
+                }
+                _ => (),
+            }
+        }
+    }
+    command == Some(expected)
+}
+
+fn desktop_available() -> bool {
+    const TOOLS: &str = "/usr/share/applications/org.armada.Tools.desktop";
+    const SESSION: &str = "/usr/share/wayland-sessions/armada-plasma.desktop";
+    [
+        "/usr/bin/steamos-session-select",
+        "/usr/bin/armada-tools",
+        "/usr/libexec/armada/armada-tools-priv",
+        "/usr/libexec/armada/armada-plasma-session",
+    ]
+    .iter()
+    .all(|path| file(path, true) == File::Valid)
+        && [
+            (TOOLS, "/usr/bin/armada-tools"),
+            (
+                SESSION,
+                "/usr/libexec/armada/armada-plasma-session standalone",
+            ),
+        ]
+        .iter()
+        .all(|(path, expected)| {
+            file(path, false) == File::Valid
+                && bounded(Path::new(path)).is_some_and(|data| desktop_entry(&data, expected))
+        })
 }
 
 fn loaded(bytes: &[u8]) -> bool {
@@ -248,12 +306,29 @@ pub(super) fn inspect() -> Service {
     Service {
         registration,
         health,
+        desktop_available: desktop_available(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_fallback_requires_the_exact_supported_main_command() {
+        let expected = "/usr/bin/armada-tools";
+        let entry = format!("[Desktop Entry]\nExec={expected}\n");
+        assert!(desktop_entry(entry.as_bytes(), expected));
+        for invalid in [
+            entry.replace("Entry", "Action"),
+            format!("{entry}Hidden=true"),
+            format!("{entry}NoDisplay=true"),
+            format!("{entry}Exec={expected}"),
+            format!("{} --other", entry.trim()),
+        ] {
+            assert!(!desktop_entry(invalid.as_bytes(), expected));
+        }
+    }
+
     #[test]
     fn registration_does_not_substitute_for_the_live_service() {
         use File::*;

@@ -16,6 +16,8 @@ pub(super) enum Change {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Pending {
     pub operation: os::Operation,
+    #[serde(default)]
+    pub acknowledged: bool,
     boot: String,
     checksum: String,
     digest: String,
@@ -34,6 +36,7 @@ impl Pending {
         let boot = local.boot_id.clone().ok_or(UNKNOWN)?;
         Ok(Self {
             operation,
+            acknowledged: false,
             boot,
             checksum: local.checksum.clone(),
             digest: local.digest.clone(),
@@ -270,6 +273,7 @@ impl Center {
                 }
                 let failed = j.state == "failed";
                 self.prefs.system = None;
+                self.system.invalidate();
                 self.job = job;
                 self.job_error.clear();
                 self.unresolved = !failed;

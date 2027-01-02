@@ -353,6 +353,38 @@ pub fn handoff_pending() -> Result<bool, String> {
     }
 }
 
+// pkexec disables its own agent but can still consult an external one.
+// Check the same subject and program without allowing user interaction.
+fn already_authorized() -> bool {
+    let Ok(stat) = fs::read_to_string("/proc/self/stat") else {
+        return false;
+    };
+    let Some(start) = stat
+        .rsplit_once(')')
+        .and_then(|(_, tail)| tail.split_whitespace().nth(19))
+        .and_then(|word| word.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    // SAFETY: getuid has no preconditions or output pointers.
+    let uid = unsafe { libc::getuid() };
+    let subject = format!("{},{start},{uid}", std::process::id());
+    command::run(
+        "pkcheck",
+        &[
+            "--process",
+            &subject,
+            "--action-id",
+            "org.freedesktop.policykit.exec",
+            "--detail",
+            "program",
+            HELPER,
+        ],
+        Duration::from_secs(3),
+    )
+    .is_ok()
+}
+
 /// Only settle our own expired, unclaimed handoff. The helper takes its
 /// exclusion lock and checks the owner, ID and monotonic deadline. No job
 /// start is possible. The caller always rereads the independent receipt.
@@ -363,6 +395,7 @@ pub fn reconcile(operation: &Operation, boot: &str) {
         || handoff_pending() != Ok(true)
         || worker_active() != Ok(false)
         || !super::service().ready()
+        || !already_authorized()
     {
         return;
     }
@@ -414,6 +447,7 @@ mod tests {
             helper: super::super::Service {
                 registration: super::super::Registration::Enabled,
                 health: super::super::Health::Ready,
+                desktop_available: false,
             },
             checksum: "a".repeat(64),
             boot_id: Some("1".repeat(32)),

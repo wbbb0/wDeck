@@ -263,7 +263,7 @@ impl Core {
             return self.enter_updates(target);
         }
         if role != SETTINGS {
-            return self.open_tool_step(role, view);
+            return self.open_tool_step(role, view, None);
         }
         self.navigate_settings(view, SettingsMove::Open)
     }

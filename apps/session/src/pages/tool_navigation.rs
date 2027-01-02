@@ -518,7 +518,12 @@ impl Pages {
 }
 
 impl Core {
-    pub(crate) fn open_tool_step(&mut self, role: Role, view: View) -> Result<()> {
+    pub(crate) fn open_tool_step(
+        &mut self,
+        role: Role,
+        view: View,
+        cursor: Option<&str>,
+    ) -> Result<()> {
         // Domain drafts are real frames in the presentation history. Only the
         // Update Center owns a replaceable external component path.
         let movement = if role == UPDATES && view != View::Updates(updater::Screen::Hub) {
@@ -526,7 +531,7 @@ impl Core {
         } else {
             SettingsMove::Push
         };
-        self.push_with_movement(role, view, movement)
+        self.push_with_movement(role, view, movement, cursor)
     }
 
     pub(super) fn request_tool_back(&mut self, role: Role) -> Result<()> {

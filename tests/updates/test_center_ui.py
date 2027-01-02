@@ -107,6 +107,22 @@ def exercise(binary, pages, output, light, width=1280, height=720):
         show("armUnknown", 21)
         send(link, {"Navigate": "y"})
         expect(link, 21, "online")
+        show("setupLink", 22)
+        send(link, {"Navigate": "a"})
+        expect(link, 22, "component.maintenance")
+        UI["xd"]("mousemove", width // 2, height * 175 // 720, "click", 1)
+        expect(link, 22, "component.maintenance")
+        show("setup", 23)
+        send(link, {"Navigate": "b"})
+        expect(link, 23, "cancel")
+        show("setupChanged", 24)
+        UI["key"]("Escape")
+        expect(link, 24, "cancel")
+        show("setupRepair", 25)
+        show("setupReview", 26)
+        show("setupStale", 27)
+        send(link, {"Navigate": "b"})
+        expect(link, 27, "cancel")
 
 
 if __name__ == "__main__":

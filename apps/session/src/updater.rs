@@ -31,6 +31,7 @@ pub(super) enum Destination {
     Steam,
     Frontend,
     Components,
+    Shortcut,
     Banana,
     Runner {
         install: uuid::Uuid,
@@ -67,6 +68,7 @@ pub(super) enum Screen {
     PrepareFrontend(frontend::Proposal),
     FrontendNotes,
     Components,
+    Maintenance,
     Shortcut(shortcut::State),
     SwitchCore,
     Advanced,
@@ -1136,6 +1138,7 @@ impl Core {
                     Screen::Frontend
                     | Screen::Hub
                     | Screen::Components
+                    | Screen::Maintenance
                     | Screen::FrontendAdvanced
                     | Screen::FrontendNotes,
                 )) => true,
@@ -1414,6 +1417,7 @@ impl Core {
                         | Screen::Armada
                         | Screen::Frontend
                         | Screen::Components
+                        | Screen::Maintenance
                         | Screen::FrontendNotes
                         | Screen::Banana(..)
                         | Screen::ArmadaAdvanced

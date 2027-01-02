@@ -10,7 +10,6 @@ mod actions;
 mod exit;
 pub(super) use exit::ExitReview;
 mod browser;
-pub(super) use browser::rule_editor;
 mod firefox;
 mod runtime;
 #[cfg(test)]
@@ -24,10 +23,6 @@ pub(crate) enum Screen {
     Add,
     Settings,
     Browser,
-    Rules,
-    ReviewRule,
-    Rule(Uuid),
-    Firefox(Uuid, u64, u64, TaskPage),
     Intent(Uuid),
     Discard(Uuid),
     Close,
@@ -39,14 +34,6 @@ pub(crate) enum Screen {
     Cancel(Uuid),
     Link(Uuid),
     Forget(Uuid),
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TaskPage {
-    Detail,
-    Menu,
-    Pause,
-    Cancel,
-    Forget,
 }
 #[derive(Default, Clone, PartialEq)]
 pub(crate) struct Draft {
@@ -225,11 +212,9 @@ impl Core {
         let d = &self.downloads;
         let u = &self.download_ui;
         let b = &self.browser_downloads;
-        let active = b.tasks().iter().filter(|t| !firefox::finished(t)).count();
-        let count = d.tasks.iter().filter(|t| !t.done()).count() + active + b.intents().len();
-        let completed = d.tasks.len() + b.tasks().len() + b.intents().len() - count;
+        let count = d.tasks.iter().filter(|t| !t.done()).count() + b.intents().len();
+        let completed = d.tasks.len() + b.intents().len() - count;
         let warning = !b.intents().is_empty()
-            || b.tasks().iter().any(firefox::attention)
             || d.tasks
                 .iter()
                 .any(|t| !t.done() && !t.live() && t.record.problem.is_some());
@@ -237,14 +222,9 @@ impl Core {
             format!("下载中 ({count}){}", if warning { " · 需处理" } else { "" }),
             format!("已完成 ({completed})"),
         ];
-        let total_speed = b
-            .tasks()
-            .iter()
-            .fold(d.speed(), |total, t| total.saturating_add(firefox::rate(t)));
+        let total_speed = d.speed();
         let mut p = Page::download_list(
-            if b.overflow() {
-                "部分任务请在 Firefox 查看".into()
-            } else if total_speed == 0 {
+            if total_speed == 0 {
                 String::new()
             } else {
                 speed(total_speed)
@@ -289,13 +269,6 @@ impl Core {
             }
             u.add_row(&mut p, r.id, f);
         }
-        for t in b
-            .tasks()
-            .iter()
-            .filter(|t| firefox::finished(t) == u.completed)
-        {
-            u.add_row(&mut p, t.id, firefox::row(t));
-        }
         p
     }
     pub(super) fn download_page(&self, s: Screen) -> Page {
@@ -323,18 +296,7 @@ impl Core {
             }
             Screen::Close => Page::new("downloads.close", "关闭下载管理？")
                 .style(Style::Menu)
-                .note(
-                    if self
-                        .browser_downloads
-                        .tasks()
-                        .iter()
-                        .any(|t| !firefox::finished(t))
-                    {
-                        format!("{} 项 wDeck 下载将暂停。Firefox 下载不受影响。", d.count())
-                    } else {
-                        format!("{} 项 wDeck 下载将暂停", d.count())
-                    },
-                )
+                .note(format!("{} 项 wDeck 下载将暂停", d.count()))
                 .fields([
                     Field::new("keep", "留在后台").primary(),
                     Field::new("close", "暂停并关闭"),
@@ -367,12 +329,7 @@ impl Core {
                         }),
                 ])
             }
-            Screen::Browser | Screen::Rules | Screen::ReviewRule | Screen::Rule(_) => {
-                self.browser_settings_page(s)
-            }
-            Screen::Firefox(id, generation, revision, page) => {
-                self.firefox_page(id, generation, revision, page)
-            }
+            Screen::Browser => self.browser_settings_page(),
             Screen::Intent(id) | Screen::Discard(id) => self.browser_intent_page(id, s),
             Screen::Add => {
                 let a = &self.download_ui.draft;

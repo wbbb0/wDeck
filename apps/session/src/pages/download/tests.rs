@@ -851,6 +851,7 @@ fn frame_actor_firefox_intent_survives_back_and_failed_enqueue_until_commit() ->
             let add = shown(core, Screen::Add);
             assert!(!add.accepts(add.revision, "url", "http://127.0.0.1/other.zip"));
             assert_eq!(core.download_ui.draft.handoff, Some(id));
+            assert!(core.download_ui.draft.once);
             Ok(())
         };
         recover(core)?;
@@ -957,15 +958,7 @@ fn frame_actor_downloads_duplicate_details_keep_the_add_form_and_skip_the_prompt
 fn settings_cannot_authorize_firefox_management_transfers_or_recovery() {
     let id = Uuid::new_v4();
     let mut pages = Pages::default();
-    for screen in [
-        Screen::Browser,
-        Screen::Rules,
-        Screen::ReviewRule,
-        Screen::Rule(id),
-        Screen::Firefox(id, 1, 1, TaskPage::Cancel),
-        Screen::Intent(id),
-        Screen::Discard(id),
-    ] {
+    for screen in [Screen::Browser, Screen::Intent(id), Screen::Discard(id)] {
         let view = View::Download(screen);
         assert!(!view.accepts_data_host(UPDATES));
         assert!(view.accepts_data_host(DOWNLOADS));
@@ -974,23 +967,21 @@ fn settings_cannot_authorize_firefox_management_transfers_or_recovery() {
         assert!(page.accepts(page.revision, "ok", ""));
         assert!(pages.authorize(SETTINGS, page.revision, "ok", "").is_none());
     }
-    let view = View::Download(Screen::Rules);
+    let view = View::Download(Screen::Add);
     pages.stacks.insert(SETTINGS, vec![view.clone()]);
     let page = pages.grant(
         SETTINGS,
         view.clone(),
-        Page::new("downloads.rules", "直链规则")
-            .fields([Field::new("rule-url", "公开直链").edit(1024)]),
+        Page::new("downloads.add", "新建下载").fields([Field::new("url", "链接").edit(8192)]),
     );
-    assert!(!pages.settings_editor_allowed(page.revision, "rule-url"));
+    assert!(!pages.settings_editor_allowed(page.revision, "url"));
     let next = pages.grant(
         SETTINGS,
         view,
-        Page::new("downloads.rules", "直链规则")
-            .fields([Field::new("rule-url", "公开直链").password()]),
+        Page::new("downloads.add", "新建下载").fields([Field::new("url", "链接").password()]),
     );
-    assert!(!pages.settings_editor_allowed(page.revision, "rule-url"));
-    assert!(!pages.settings_editor_allowed(next.revision, "rule-url"));
+    assert!(!pages.settings_editor_allowed(page.revision, "url"));
+    assert!(!pages.settings_editor_allowed(next.revision, "url"));
 }
 
 #[test]

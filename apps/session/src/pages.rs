@@ -525,7 +525,6 @@ pub(super) struct Pages {
     settings_candidate: Option<settings_navigation::Candidate>,
     settings_back: Option<u64>,
     settings_download_location: Option<u64>,
-    browser_rule_draft: Option<String>,
     management_editor: Option<management_editor::Grant>,
     // Only the projection currently granted to the shared Saves window.
     // Other instances keep their own draft and generation in Archives.
@@ -674,9 +673,6 @@ impl Pages {
     }
 
     pub(super) fn forget_client(&mut self, role: Role) {
-        if role == DOWNLOADS {
-            self.browser_rule_draft = None;
-        }
         self.retire_device(role);
         self.permits.remove(&role);
         self.stacks.remove(&role);
@@ -1446,9 +1442,6 @@ impl Core {
     }
 
     fn render_page_at(&mut self, r: Role, cursor: Option<&str>) -> Result<()> {
-        if r == DOWNLOADS {
-            self.refresh_firefox_detail();
-        }
         if r == GAME && self.focus.valid(self.focus.epoch, GAME) {
             if let Some(View::Runtime(review)) = self.pages.view_mut(r) {
                 review.retire_stale_check(self.focus.epoch);

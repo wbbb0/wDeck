@@ -13,6 +13,7 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
         checkpoint BLOB CHECK(length(checkpoint)<=164228)
     )",
     )?;
+    super::firefox::capture_schema(db)?;
     Ok(())
 }
 impl State {

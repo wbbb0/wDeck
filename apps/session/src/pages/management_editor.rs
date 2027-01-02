@@ -69,9 +69,6 @@ impl Pages {
             (DOWNLOADS, View::Download(download::Screen::Link(_))) => {
                 grant.key == "url" && limit == 8192
             }
-            (DOWNLOADS, View::Download(download::Screen::Rules)) => {
-                download::rule_editor(&p.wire, &grant.key, limit)
-            }
             (Role::App(ManagementKind::SteamList), View::SteamList) => matches!(
                 (p.wire.id.as_str(), grant.key.as_str(), limit),
                 ("steam-list-games", "list-query", 120)
@@ -274,13 +271,6 @@ mod tests {
             (LIST, View::SteamList, "steam-list-draft", "list-text", 60),
             (LIST, View::SteamList, "steam-list-draft", "list-text", 540),
             (LIST, View::SteamList, "steam-list-draft", "list-title", 120),
-            (
-                DOWNLOADS,
-                View::Download(download::Screen::Rules),
-                "downloads.rules",
-                "rule-url",
-                1024,
-            ),
         ] {
             pages.stacks.insert(role, vec![view.clone()]);
             let mut grant = Grant {

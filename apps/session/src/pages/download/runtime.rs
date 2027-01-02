@@ -14,7 +14,6 @@ impl Core {
                 Screen::List
                     | Screen::More
                     | Screen::Browser
-                    | Screen::DisableBrowser
                     | Screen::Rules
                     | Screen::ReviewRule
                     | Screen::Rule(_)

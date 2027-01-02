@@ -322,14 +322,13 @@ impl Core {
             (Screen::More, "clear") => Screen::Clear,
             (Screen::More, "settings") => Screen::Settings,
             (Screen::More, "browser") => Screen::Browser,
-            (
-                Screen::Browser
-                | Screen::DisableBrowser
-                | Screen::Rules
-                | Screen::ReviewRule
-                | Screen::Rule(_),
-                _,
-            ) => return self.browser_setting_field(role, s, key, value),
+            (Screen::More, "hide-install-hint") => {
+                self.browser_action(role, downloads::firefox::model::Action::HideInstallHint)?;
+                return self.show_list();
+            }
+            (Screen::Browser | Screen::Rules | Screen::ReviewRule | Screen::Rule(_), _) => {
+                return self.browser_setting_field(role, s, key, value)
+            }
             (Screen::Firefox(id, generation, revision, page), _) => {
                 return self.firefox_field(id, generation, revision, page, key)
             }

@@ -3,6 +3,7 @@ use super::*;
 pub(super) mod banana;
 pub(super) mod frontend;
 mod jobs;
+mod refresh;
 pub(super) mod shortcut;
 use pages::{View, UPDATES};
 use serde::{Deserialize, Serialize};
@@ -200,6 +201,7 @@ impl<L> Source<L> {
     }
     pub fn checking(&self) -> bool {
         self.pending.is_some_and(|r| r != Request::Local)
+            || self.retry.is_some_and(|r| r != Request::Local)
     }
     fn begin(&mut self, req: Request) -> bool {
         if let Some(old) = self.pending {
@@ -237,7 +239,7 @@ impl<L> Source<L> {
     where
         L: PartialEq,
     {
-        let checking = self.checking();
+        let checking = self.pending.is_some_and(|r| r != Request::Local);
         if checking && self.started != self.epoch.load(Ordering::Acquire) {
             self.invalidate();
         }

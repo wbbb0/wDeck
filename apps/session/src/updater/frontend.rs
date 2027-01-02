@@ -51,7 +51,7 @@ pub(crate) enum SystemState {
     Blocked,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum SourceKind {
     Github,
@@ -116,6 +116,27 @@ fn valid_tag(tag: &str) -> bool {
 }
 
 impl Status {
+    // Inspect reports local facts only. Keep the last signed offer solely
+    // for the same installation. Install rechecks its proof at the source.
+    fn retain_offer(&mut self, old: &Self) {
+        if self.selected == old.selected
+            && self.active == old.active
+            && self.selected_serial == old.selected_serial
+            && self.channel == old.channel
+            && self.source_kind == old.source_kind
+            && self.previous == old.previous
+            && self.rollback == old.rollback
+            && self.prepared.is_none()
+            && self.candidate.is_none()
+        {
+            self.candidate.clone_from(&old.candidate);
+            self.candidate_serial = old.candidate_serial;
+            self.install.clone_from(&old.install);
+            self.notes.clone_from(&old.notes);
+            self.size = old.size;
+        }
+    }
+
     pub fn needs_system(&self) -> bool {
         matches!(self.update_phase, Some(UpdatePhase::SystemRequired))
     }
@@ -803,7 +824,10 @@ impl Frontend {
         let status = self.status.as_ref()?;
         let withdraw = Some(status.selected.as_str()) != self.running();
         if let Some(target) = &status.prepared {
-            if withdraw || status.active.as_deref() != self.running() {
+            if withdraw
+                || status.active.as_deref() != self.running()
+                || (!rollback && status.system_state != Some(SystemState::Verified))
+            {
                 return None;
             }
             return Some(Proposal {
@@ -904,6 +928,10 @@ impl Frontend {
             committing: false,
         });
     }
+    pub(super) fn inspect(&mut self) {
+        self.begin(Action::Inspect, None, false);
+    }
+
     pub fn request(&mut self, req: Request) {
         if let Some(t) = self.task.as_mut() {
             if req == Request::Check
@@ -914,22 +942,20 @@ impl Frontend {
             }
             return;
         }
-        if req == Request::Local && self.status.is_some() {
+        if req == Request::Local {
+            if self.status.is_none() {
+                self.inspect();
+            }
             return;
         }
         if self
             .status
             .as_ref()
-            .is_some_and(|s| self.running() != Some(s.selected.as_str()))
+            .is_some_and(|s| self.running() != Some(s.selected.as_str()) || s.prepared.is_some())
         {
             return;
         }
-        let action = if req == Request::Local {
-            Action::Inspect
-        } else {
-            Action::Check
-        };
-        self.begin(action, None, req == Request::Automatic)
+        self.begin(Action::Check, None, req == Request::Automatic)
     }
     pub fn submit(&mut self, proposal: &Proposal, seat: PowerSeat) {
         if self.busy()
@@ -1057,7 +1083,12 @@ impl Frontend {
                             self.request(Request::Check);
                         }
                     }
-                    Ok(status) => {
+                    Ok(mut status) => {
+                        if task.request == Action::Inspect {
+                            if let Some(old) = self.status.as_ref() {
+                                status.retain_offer(old);
+                            }
+                        }
                         if let Some(note) = status.preparation_note() {
                             self.message = note.into();
                             let previous = self.status.as_ref().and_then(|s| s.prepared.as_ref());
@@ -1159,6 +1190,12 @@ mod tests {
         let change = f.poll(true).unwrap();
         assert!(!change.installed);
         assert_eq!(change.message.as_deref(), Some("需要先完成系统组件恢复"));
+        assert!(f.offer(false).is_none());
+        assert_eq!(f.offer(true).unwrap().action, Action::Discard);
+        let status = f.status.as_mut().unwrap();
+        status.update_phase = Some(UpdatePhase::Prepared);
+        status.reason = None;
+        status.system_state = Some(SystemState::Verified);
         let resume = f.offer(false).unwrap();
         let discard = f.offer(true).unwrap();
         assert_eq!(resume.action, Action::Continue);

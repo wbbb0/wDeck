@@ -97,6 +97,20 @@ pub(super) fn local(data: &Path, job: &Job) -> Result<(Selection, bool)> {
     let _writer = slots::lock(&dir)?;
     let selection = Selection::load(&dir)?;
     selection.sweep(&dir);
+    inspect_selection(data, job, selection)
+}
+
+/// Status reads must not create directories or clean up slots and game packs.
+pub(super) fn inspect(data: &Path, job: &Job) -> Result<(Selection, bool)> {
+    let dir = data.join("runtimes/banana");
+    if dir.canonicalize().as_ref().ok() != Some(&dir) {
+        return Err(STORAGE);
+    }
+    let _reader = slots::lock(&dir)?;
+    inspect_selection(data, job, Selection::load(&dir)?)
+}
+
+fn inspect_selection(data: &Path, job: &Job, selection: Selection) -> Result<(Selection, bool)> {
     // A valid pointer to a damaged AppDir is still enough authority for an
     // explicit, offline rollback. Never run the damaged program to inspect it.
     let damaged = selection

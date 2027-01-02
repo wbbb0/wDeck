@@ -234,11 +234,16 @@ def checked_pending(item, *, allow_old=False):
 def require_maintenance(state, base, *, expected=None):
     # Only called under the runtime lock after verifying the unit identity.
     require(stopped(state), "busy")
-    last = read_record(base / "status.json")
-    require(last is None or last.get("state") in ("done", "failed"), "busy")
     require_idle()
     item = read_record(base / "request", MAX_REQUEST)
     require(expected is None or item == expected, "busy")
+    last = read_record(base / "status.json")
+    if last is not None and last.get("state") == "running":
+        # A second interruption can also kill ExecStopPost. Maintenance
+        # may copy a recorded outcome, never infer one from a stopped unit.
+        require(item is None and restore_terminal(last, base), "busy")
+        return None
+    require(last is None or last.get("state") in ("done", "failed"), "busy")
     if item is None:
         return None
     item = checked_pending(item, allow_old=True)
@@ -499,15 +504,28 @@ def worker():
     return 0
 
 
-def settle_interrupted(item, base, *, unclaimed=False):
+def restore_terminal(item, base, *, unclaimed=False):
+    require(type(item.get("id")) is str and re.fullmatch(OPERATION, item["id"])
+            and type(item.get("action")) is str and item["action"] in FIELDS
+            and type(item.get("target")) is str, "busy")
     completed = read_record(result_path(item, base))
     if completed is None:
+        return False
+    require(completed.keys() == {"id", "action", "target", "state", "progress", "error"}
+            and identity(completed) == identity(item), "busy")
+    done = completed["state"] == "done" and completed["progress"] == 100 and completed["error"] is None
+    failed = (completed["state"] == "failed" and completed["progress"] is None
+              and completed["error"] in ("busy", "changed", "denied", "failed", "interrupted",
+                                         "invalid", "network", "power", "storage", "unsupported"))
+    require(done or failed, "busy")
+    require(not unclaimed or completed["error"] == "interrupted", "busy")
+    publish("status.json", completed, 0o644, base=base)
+    return True
+
+
+def settle_interrupted(item, base, *, unclaimed=False):
+    if not restore_terminal(item, base, unclaimed=unclaimed):
         report(item, "failed", error="interrupted", base=base)
-    else:
-        require(identity(completed) == identity(item) and completed["state"] in ("done", "failed"))
-        if unclaimed:
-            require(completed["state"] == "failed" and completed.get("error") == "interrupted", "busy")
-        publish("status.json", completed, 0o644, base=base)
     (base / "request").unlink(missing_ok=True)
 
 

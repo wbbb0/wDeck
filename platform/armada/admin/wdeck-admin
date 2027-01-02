@@ -1,0 +1,95 @@
+#!/usr/bin/python3 -IBS
+"""Administrator media entry point. Authenticate the whole file before provisioning."""
+import base64
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import stat
+import sys
+import tempfile
+import zlib
+
+MEDIA = None
+MODULES = {"system-service", "components.py", "material.py", "endpoint.py",
+           "armada_adapter.py", "power_adapter.py"}
+TOOLS = {"install-armada.py", "wdeck-update.py", "install-update-helper.py"}
+SHARED = {"install-armada.py": "platform/armada/install-armada.py",
+          "wdeck-update.py": "platform/armada/wdeck-update.py",
+          "handheld.py": "platform/armada/handheld.py",
+          "power-lease": "system/power/lease", "update-helper": "system/armada-update/update-helper"}
+CODE = MODULES | TOOLS | set(SHARED)
+KIT = Path("/var/usrlocal/libexec/wdeck-admin")
+ADMIN = Path("/var/lib/wdeck-admin")
+
+
+def check(condition):
+    if not condition:
+        raise RuntimeError("unsupported administrator invocation")
+
+
+def trusted(path, directory=False):
+    for item in (*reversed(path.parents), path):
+        info = item.lstat()
+        check(info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022)
+        check(stat.S_ISDIR(info.st_mode) if directory or item != path else
+              stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+
+
+def main():
+    check(not os.getuid() and not os.geteuid() and not os.getgid() and not os.getegid()
+          and sys.flags.no_site and sys.flags.isolated and sys.flags.dont_write_bytecode
+          and os.uname().machine == "aarch64" and not os.path.lexists("/sys/fs/selinux/enforce")
+          and os.path.samefile("/proc/self/ns/mnt", "/proc/1/ns/mnt"))
+    actor = os.environ.get("PKEXEC_UID")
+    os.environ.clear()
+    os.environ.update(PATH="/usr/sbin:/usr/bin", LC_ALL="C.UTF-8", HOME="/root")
+    os.umask(0o077)
+    os.chdir("/")
+    source = Path(__file__)
+    trusted(source)
+    uid = pwd.getpwnam("armada").pw_uid
+    check(uid > 0 and MEDIA and source.is_absolute())
+    if sys.argv[1:] == ["provision"]:
+        check(actor is None and source.parent != KIT)
+        action = "provision"
+    else:
+        check(len(sys.argv) == 3 and sys.argv[1] in ("setup", "recover", "revoke")
+              and source == KIT / "wdeck-admin" and actor == str(uid))
+        action = sys.argv[1]
+    trusted(Path("/run"), True)
+    trusted(Path("/var/lib"), True)
+    if action == "provision" and not os.path.lexists(ADMIN):
+        ADMIN.mkdir(mode=0o700)
+    trusted(ADMIN, True)
+    check(stat.S_IMODE(ADMIN.stat().st_mode) == 0o700)
+    guard = os.open(ADMIN, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    files = {k: base64.b64decode(v, validate=True) for k, v in
+             json.loads(zlib.decompress(base64.b64decode(MEDIA, validate=True))).items()}
+    check(files.keys() == CODE | {"admin_install.py", "trust.json", "action", "release.json", "release.sig"})
+    with tempfile.TemporaryDirectory(dir="/run", prefix="wdeck-admin-") as temporary:
+        work = Path(temporary)
+        for name in CODE | {"admin_install.py", "release.json", "release.sig"}:
+            (work / name).write_bytes(files[name])
+        sys.path.insert(0, temporary)
+        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        for base in ("/usr/lib64", "/usr/lib"):
+            path = Path(base) / version / "site-packages"
+            if path.exists():
+                trusted(path, True)
+                sys.path.append(str(path))
+        import admin_install
+        import handheld
+        script = source.read_bytes()
+        check(b"MEDIA = " + repr(MEDIA).encode("ascii") in script.splitlines())
+        installer = admin_install.Installer(files, work, script, uid, handheld.detect().compatible)
+        installer.execute(action, None if action == "provision" else sys.argv[2])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Exception, SystemExit):
+        raise SystemExit(1) from None

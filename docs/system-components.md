@@ -4,13 +4,13 @@
 
 ## 初始信任
 
-首装和安装端自身更新须由可信本地管理员工具完成。以下是安装布局与审核条件，本目录不含自动安装、提权或启用策略的脚本。
+首装和安装端自身更新使用[独立签名的管理员介质](administrator-media.md)。管理员核验并预置介质后，安装与恢复工具可请求系统授权以建立管理服务。普通更新包不携带该入口，也不授予预置资格。以下为安装布局与审核条件。
 
 - 系统服务由系统总线按需以 root:root 启动，使用独立受信目录 `/var/usrlocal/libexec/wdeck-system`，命令为 `/usr/bin/python3 -IBS /var/usrlocal/libexec/wdeck-system/system-service`。固定环境，禁止继承用户的 Python 配置、总线地址或可写导入目录。服务空闲 30 秒自行退出。保留主机挂载命名空间，以便核实电源恢复。仅适用于已核实的 Armada ARM64、支持的设备树及 SELinux 未启用环境。
 - 目录内单独核实 `system-service`、`endpoint.py`、`components.py`、`material.py`、`armada_adapter.py`，以及同批受信 `tools/{install-armada.py,wdeck-update.py,install-update-helper.py}`、`platform/armada/{handheld.py,update-helper}` 的副本。启用电源还需要 `power_adapter.py` 和同批 `platform/armada/power/lease` 的独立副本 `power-lease`。这些文件均置于同一目录。普通包不能更新该目录。目录、祖先、代码和发行版的 PyGObject 仅允许 root 写，禁止未审查文件或导入缓存。
 - 系统总线仅允许 root 持有 `org.wdeck.System1`，仅向目标本机用户开放下列固定接口。独立核对[管理员动作模板](../platform/armada/system/org.wdeck.system.policy.in)，活动本机用户要求一次管理员验证，不保留跨目标授权。保留消息尾缀。安装端和动作模板均不属于常规更新目标，不扩展现有 `wdeck-update` 的免交互权限。
 - `/etc/wdeck-system/trust.json` 为 root:root 0600。沿用发行工具的 `source`、`channel`、`target`、`key` 四字段，分别固定到该项目 GitHub Releases API、`stable`、`armada-aarch64` 和独立核实过的 Ed25519 公钥 DER 十六进制。另有必填对象 `legacy`，通常为空。接管已安装的服务时只登记管理员从受信旧材料独立重建的对应组件摘要，按 `install-armada.py` 的 `component_digest` 和包内文件模式计算。禁止从待接管的现场文件自动登记。旧组缺件、不匹配或非本项目文件均保留现场。
-- 管理员预建固定目标父目录和仅 root 可写的祖先。受信记录目录为 `/var/lib/wdeck-system`，root:root 0700。仅全新安装可用 `components.initial(material, handheld.detect().compatible)` 建立 `state.json`，用受信 `save` 原子持久化为 0600。已有正式发行记录时，先独立验证并带入相应 `high` 和 `seen`，不得因迁移回到较低序号。记录缺失、换机、信任不符或无法解析时拒绝服务，切勿重新初始化来修复。
+- 管理端核对固定目标父目录和仅 root 可写的祖先。受信记录目录为 `/var/lib/wdeck-system`，root:root 0700。仅全新安装可用 `components.initial(material, handheld.detect().compatible)` 建立 `state.json`，原子持久化为 0600。已有正式发行记录时，先独立验证并带入相应 `high` 和 `seen`，不得因迁移回到较低序号。记录缺失、换机、信任不符或无法解析时拒绝服务，切勿重新初始化来修复。
 - 管理员还需核实固定单元、服务激活配置、系统总线访问范围、登录归属与回退介质。未在实际设备建立或确认这些条件时，不提供可用的桌面续办承诺。可信桌面入口需重新读取原始材料、展示实际变更并重新预约。
 
 ## 调用契约
@@ -58,6 +58,7 @@ Inventory 的 `version` 为 1，`components` 对两个固定标识分别返回 `
 ```sh
 /usr/bin/python3 -IB tests/updates/test_components.py
 /usr/bin/python3 -IB tests/updates/test_components_bus.py
+/usr/bin/python3 -IB tests/updates/test_admin.py
 ```
 
 样本使用合成签名、模拟设备和服务。总线测试只连接临时私有总线，验证真实 Unix 文件描述符和消息往返。授权结果由替身提供。仍需独立验证真实管理员审批、登录归属、目标路径、厂商任务互斥、服务重载、物理断电、系统恢复介质及双机操作。

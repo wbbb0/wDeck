@@ -19,6 +19,7 @@ pub(crate) use copies::{copy_base, delete_checked, delete_impact, DeleteImpact};
 mod copy_tests;
 mod directions;
 pub use directions::{default_directions, direction_title, validate_directions, DirectionBinding};
+pub(crate) const TOUCH_KEYBOARD_LABEL: &str = "触摸键盘";
 #[cfg(test)]
 mod direction_tests;
 #[cfg(test)]

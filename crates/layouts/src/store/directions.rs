@@ -13,7 +13,7 @@ pub fn direction_title(action: SystemAction) -> Option<&'static str> {
     Some(match action {
         SystemAction::Switcher => "多任务",
         SystemAction::Previous => "上一个应用",
-        SystemAction::ToggleKeyboard => "主屏键盘",
+        SystemAction::ToggleKeyboard => TOUCH_KEYBOARD_LABEL,
         SystemAction::Mute => "切换静音",
         SystemAction::DoNotDisturb => "免打扰",
         SystemAction::Home => "返回主页",

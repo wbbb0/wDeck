@@ -826,7 +826,7 @@ pub(super) fn system_name(action: SystemAction) -> &'static str {
         SystemAction::Sidebar => "侧栏",
         SystemAction::Screenshot => "截图",
         SystemAction::PowerMenu => "电源菜单",
-        SystemAction::ToggleKeyboard => "显示或收起主屏键盘",
+        SystemAction::ToggleKeyboard => store::TOUCH_KEYBOARD_LABEL,
         SystemAction::SwitchApplication { .. } => "切换应用",
     }
 }

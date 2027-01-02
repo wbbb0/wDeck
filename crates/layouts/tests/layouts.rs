@@ -568,7 +568,7 @@ fn keyboard_shortcut_inherits_through_named_owner_and_temporary_layouts() {
         edit(&mut ui, &db, &mut page, key, "");
     }
     let action = "layout.binding.system.ToggleKeyboard";
-    assert_eq!(field(&page, action).label, "显示或收起主屏键盘");
+    assert_eq!(field(&page, action).label, "触摸键盘");
     assert_eq!(field(&page, action).value, "selected");
     edit(&mut ui, &db, &mut page, "layout.binding.inherit", "");
     assert_eq!(field(&page, "layout.button.Up").value, "Up");
@@ -2356,6 +2356,12 @@ fn library_is_grouped_and_preview_is_read_only() {
         assert!(page.field(old).is_none());
         assert!(ui.edit(&db, page.revision, old, "").is_err());
     }
+    assert_eq!(
+        preview(&page, "desktop", "layout.button.Up")
+            .fn_value
+            .as_deref(),
+        Some("触摸键盘")
+    );
     for key in ["layout.preset.desktop", "layout.preset.xbox"] {
         assert_eq!(field(&page, key).control, Control::Link);
         assert_eq!(field(&page, "layout.defaults").control, Control::Action);

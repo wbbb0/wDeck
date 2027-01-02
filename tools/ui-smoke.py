@@ -5271,7 +5271,7 @@ def exercise_layout_library(app, out, tmp):
                  "Start": "开始", "Select": "选择", "BackLeft": "L", "BackRight": "R"}
         values = {"layout.button." + k: v for k, v in parts.items()}
         values.update({"layout.stick.left": "方向键", "layout.stick.right": "鼠标移动"})
-        function = {"layout.button.Up": "主屏键盘", "layout.button.Down": "切换系统监视器",
+        function = {"layout.button.Up": "触摸键盘", "layout.button.Down": "切换系统监视器",
                     "layout.button.South": "Esc", "layout.button.West": "禁用",
                     "layout.button.North": "Ctrl + Shift + Alt + Enter",
                     "layout.stick.right": "滚轮 · 18 格/秒"}
@@ -5677,7 +5677,7 @@ def exercise_direction_editor(app, out, tmp):
             for name in ("Down", "undo", "apply"):
                 expect("instruction." + name)
             targets = ["Switcher", "Previous", "ToggleKeyboard", "Mute", "DoNotDisturb", "Home", "SwitchApplication"]
-            labels = ["多任务", "上一个应用", "主屏键盘", "切换静音", "免打扰", "返回主页", "切换应用"]
+            labels = ["多任务", "上一个应用", "触摸键盘", "切换静音", "免打扰", "返回主页", "切换应用"]
             show("binding", "选择操作", "",
                  [field("binding.system." + name, label, inline=i not in (0, 3), value="selected" if i == 0 else "")
                   for i, (name, label) in enumerate(zip(targets, labels))], "返回")
@@ -5820,7 +5820,7 @@ def exercise_binding_picker(app, out, tmp, role):
                   + row("system", ["Home", "Previous", "Switcher", "Sidebar", "PowerMenu"],
                         ["主页", "上一应用", "后台", "侧栏", "电源菜单"])
                   + row("system", ["ToggleKeyboard", "Screenshot", "SwitchApplication"],
-                        ["显示或收起主屏键盘", "截图", "切换应用"]))
+                        ["触摸键盘", "截图", "切换应用"]))
         system[-1]["control"] = "Link"
         show("system", system)
         nav("right", "right", "down", "a")

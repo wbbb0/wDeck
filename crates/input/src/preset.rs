@@ -479,6 +479,18 @@ impl Preset {
         }
     }
 
+    /// UI navigation always uses the chassis modifier. Only explicit Fn
+    /// shortcuts cross over from the default layout, never its outputs.
+    pub fn into_ui_shortcuts(self) -> Self {
+        let mut ui = Self::desktop();
+        if self.fn_button.is_some() {
+            ui.fn_bindings = self.fn_bindings;
+            ui.fn_bindings
+                .retain(|key, binding| key.shortcut_key() && binding.shortcut());
+        }
+        ui
+    }
+
     pub fn mapped_xbox() -> Self {
         Self {
             mode: OutputMode::MappedXbox,

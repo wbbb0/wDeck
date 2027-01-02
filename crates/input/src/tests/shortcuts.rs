@@ -5,6 +5,46 @@ const TOGGLE: Binding = Binding::System {
 };
 
 #[test]
+fn ui_projection_keeps_only_enabled_fn_shortcuts_and_preserves_navigation() {
+    let mut source = Preset::mapped_xbox();
+    source.fn_button = Some(Button::Select);
+    source.bindings.insert(Button::South, TOGGLE);
+    source.fn_bindings = [
+        (Button::Up, TOGGLE),
+        (
+            Button::Down,
+            Binding::SwitchApplication {
+                id: "monitor.desktop".into(),
+            },
+        ),
+        (Button::South, Binding::Disabled),
+        (
+            Button::East,
+            Binding::GamepadButton {
+                button: Button::South,
+            },
+        ),
+        (Button::West, Binding::Key { key: Key::Tab }),
+        (Button::Home, TOGGLE),
+    ]
+    .into();
+    let mut expected = Preset::desktop();
+    expected.fn_bindings = [
+        (Button::Up, TOGGLE),
+        (
+            Button::Down,
+            Binding::SwitchApplication {
+                id: "monitor.desktop".into(),
+            },
+        ),
+    ]
+    .into();
+    assert_eq!(source.clone().into_ui_shortcuts(), expected);
+    source.fn_button = None;
+    assert_eq!(source.into_ui_shortcuts(), Preset::desktop());
+}
+
+#[test]
 fn ui_uses_the_current_shortcut_for_both_open_and_close() {
     let now = Instant::now();
     let mut engine = Engine::default();

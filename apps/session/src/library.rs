@@ -1718,6 +1718,8 @@ impl Core {
             }
             Update::SteamProofLost { isolation_lost } => {
                 self.tasks.expire_steam_census();
+                self.updater.steam_lease(None, &self.paths.home);
+                self.refresh_steam_update_view()?;
                 if isolation_lost {
                     self.steam_bindings(vec![]);
                     self.pause.verify_windows(&self.tasks);
@@ -1787,6 +1789,7 @@ impl Core {
             Update::SteamWatch(watch) => self.updater.watch_steam(watch),
             Update::SteamStarting => {
                 self.tasks.expire_steam_census();
+                self.updater.steam_lease(None, &self.paths.home);
                 self.steam_list_client(None)?;
                 self.run.steam_starting = true;
                 self.tasks.steam_ready = false;
@@ -1799,9 +1802,9 @@ impl Core {
                 self.cards();
             }
             Update::SteamRestartReady(ticket) => {
-                let restart = self.updater.restart == Some(ticket);
+                let restart = self.updater.restart.take().filter(|(t, _)| *t == ticket);
                 self.runtime(Update::Finished("steam".into()))?;
-                if restart
+                if restart.is_some()
                     && ticket > Instant::now()
                     && !self.updater.active()
                     && !self.updater.frontend.writing()
@@ -1809,6 +1812,7 @@ impl Core {
                     && self.control.leaving.is_none()
                 {
                     self.steam()?;
+                    self.updater.expect_steam_restart(restart);
                 }
             }
             Update::SteamCloseFailed(message) => {
@@ -2052,12 +2056,18 @@ impl Core {
         self.refresh_activity()?;
         if steam_refresh {
             self.refresh_steam_details()?;
-            if matches!(
-                self.pages.view(pages::UPDATES),
-                Some(View::Updates(updater::Screen::Hub | updater::Screen::Steam))
-            ) {
-                self.render_page(pages::UPDATES)?;
-            }
+            self.refresh_steam_update_view()?;
+        }
+        Ok(())
+    }
+    fn refresh_steam_update_view(&mut self) -> Result<()> {
+        if matches!(
+            self.pages.view(pages::UPDATES),
+            Some(View::Updates(
+                updater::Screen::Hub | updater::Screen::Steam | updater::Screen::RestartSteam(_)
+            ))
+        ) {
+            self.render_page(pages::UPDATES)?;
         }
         Ok(())
     }

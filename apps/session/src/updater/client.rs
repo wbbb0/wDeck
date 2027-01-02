@@ -11,17 +11,19 @@ pub(super) struct Observation {
     lease: Option<SteamClientLease>,
     watch: Option<Box<steam::Watch>>,
     pub(super) restart: Option<Box<SteamRestart>>,
+    pub(super) expected: Option<(Instant, Box<SteamRestart>)>,
 }
 
 pub(super) struct Inspection {
     pub status: steam::Status,
+    pub completed: Option<u64>,
     pub restart: Option<Box<SteamRestart>>,
     pub report: Report<steam::Local, u64>,
 }
 
 impl Center {
     pub fn client_probe(&mut self, home: &Path, req: Request) {
-        if !self.client.begin(req) {
+        if self.steam_updating() || !self.client.begin(req) {
             return;
         }
         let home = home.to_owned();
@@ -29,6 +31,10 @@ impl Center {
         let lease = self.observation.lease.clone();
         let watch = self.observation.watch.clone();
         let pending = self.phase == Some(Phase::Pending);
+        let expected =
+            self.observation.expected.clone().filter(|(deadline, _)| {
+                *deadline > Instant::now() && self.phase == Some(Phase::Ready)
+            });
         if !self.spawn(move || {
             let status = Cell::new(steam::Status::Verified);
             let mut report = probe(
@@ -58,10 +64,20 @@ impl Center {
             } else {
                 None
             };
+            let completed = expected.and_then(|(_, old)| {
+                let local = report.local.as_ref()?;
+                old.completed(lease.as_ref()?, watch.as_deref()?, local)
+                    .then_some(local.version)
+            });
             Reply::Steam(
                 generation,
                 Box::new(Inspection {
-                    status: status.get(),
+                    status: if report.local.is_some() {
+                        steam::Status::Verified
+                    } else {
+                        status.get()
+                    },
+                    completed,
                     restart,
                     report,
                 }),
@@ -78,9 +94,14 @@ impl Center {
             ..Default::default()
         };
         self.phase = None;
+        self.retire_client();
+    }
+
+    fn retire_client(&mut self) {
         self.client.invalidate();
         self.client.local = None;
         self.steam_status = steam::Status::Unread;
+        self.observation.restart = None;
     }
 
     pub fn steam_lease(&mut self, lease: Option<&SteamClientLease>, home: &Path) {
@@ -88,13 +109,30 @@ impl Center {
             return;
         }
         self.observation.lease = lease.cloned();
-        self.observation.restart = None;
-        self.client.invalidate();
+        self.retire_client();
         self.client_probe(home, Request::Local);
     }
 
-    pub fn watch_steam(&mut self, mut watch: Box<steam::Watch>) {
+    pub fn expect_steam_restart(&mut self, restart: Option<(Instant, Box<SteamRestart>)>) {
+        self.observation.expected =
+            restart.map(|(_, offer)| (Instant::now() + Duration::from_secs(300), offer));
+    }
+
+    pub fn watch_steam(&mut self, watch: Box<steam::Watch>) {
+        let expected = self.observation.expected.take();
         self.stop_watching();
+        self.observation.expected = expected;
+        self.observation.watch = Some(watch);
+        self.resume_steam();
+    }
+
+    pub fn resume_steam(&mut self) {
+        if self.observation.stop.is_some() {
+            return;
+        }
+        let Some(mut watch) = self.observation.watch.clone() else {
+            return;
+        };
         let generation = self.observation.generation;
         let tx = self.tx.clone();
         let (stop, rx) = bounded::<()>(0);
@@ -137,6 +175,9 @@ impl Center {
         }
         if let Some((phase, watch)) = event {
             self.observation.watch = Some(watch);
+            if self.phase == Some(phase) && self.steam_updating() {
+                return false;
+            }
             self.phase = Some(phase);
         } else {
             self.observation.stop = None;
@@ -146,13 +187,15 @@ impl Center {
             self.phase = None;
         }
         self.observation.restart = None;
-        if self.client.busy() {
-            self.client.invalidate();
-        }
-        if !self.steam_updating() {
-            self.client_probe(home, Request::Local);
+        if self.steam_updating() {
+            if self.steam_status != steam::Status::Unread || self.client.busy() {
+                self.retire_client();
+            }
         } else {
-            self.client.key.clear();
+            if self.client.busy() {
+                self.client.invalidate();
+            }
+            self.client_probe(home, Request::Local);
         }
         true
     }
@@ -178,13 +221,13 @@ impl Core {
     }
 
     pub(crate) fn confirm_steam_restart(&mut self, offer: &SteamRestart) -> Result<()> {
-        if !self.admit_task() || self.steam_restart_offer() != Some(offer) {
+        if self.steam_restart_offer() != Some(offer) || !self.admit_task() {
             self.inform("客户端状态已变化，请重新检查");
             return Ok(());
         }
         let ticket = Instant::now() + wdeck_launcher::STEAM_SHUTDOWN_TIMEOUT;
         self.request_steam_exit(Some((ticket, Box::new(offer.clone()))), None)?;
-        self.updater.restart = Some(ticket);
+        self.updater.restart = Some((ticket, Box::new(offer.clone())));
         Ok(())
     }
 }

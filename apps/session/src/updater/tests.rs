@@ -305,7 +305,7 @@ fn transport_evidence_requires_the_same_source_route_and_generation() {
     assert!(rejected.proxy.is_none());
 }
 
-fn native_fixture() -> bool {
+pub(crate) fn native_fixture() -> bool {
     if enabled("WD_STEAM_UPDATE_FIXTURE") {
         return true;
     }
@@ -322,7 +322,7 @@ fn native_fixture() -> bool {
     assert!(status.success());
     false
 }
-fn local_client() -> steam::Local {
+pub(crate) fn local_client() -> steam::Local {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join(".local/share/Steam");
     let package = root.join("package");
@@ -340,12 +340,12 @@ fn local_client() -> steam::Local {
 
 #[test]
 fn restored_route_reuses_only_the_matching_persisted_result() {
-    if !native_fixture() {
+    if !super::native_fixture() {
         return;
     }
     let db = rusqlite::Connection::open_in_memory().unwrap();
     let mut center = Center::for_platform(&db, false, true);
-    center.client.local = Some(local_client());
+    center.client.local = Some(super::local_client());
     let now = db::now();
     center.prefs.client = Some(Cache {
         key: "home".into(),
@@ -505,7 +505,7 @@ fn install_fixture() -> (Center, Proposal) {
 
 #[test]
 fn stale_route_key_cannot_rebind_another_local_snapshot() {
-    if !native_fixture() {
+    if !super::native_fixture() {
         return;
     }
     let peer = local_client();

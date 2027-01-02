@@ -283,3 +283,219 @@ fn native_update_uses_only_the_current_normal_channel_and_root() {
     assert!(local().is_err());
     assert_eq!(version(br#""linuxarm64" {"version" "3"}"#, true), None);
 }
+
+fn append(root: &Path, message: &str) {
+    fs::create_dir_all(root.join("logs")).unwrap();
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("logs/bootstrap_log.txt"))
+        .unwrap();
+    writeln!(f, "[2026-12-26 04:31:06] {message}").unwrap();
+}
+
+fn write_build(root: &Path, channel: Channel, build: u64) {
+    let base = root.join("package").join(channel.manifest());
+    fs::write(base.with_extension("installed"), "VERSION=3\n").unwrap();
+    fs::write(
+        base.with_extension("manifest"),
+        format!(r#""linuxarm64" {{ "version" "{build}" }}"#),
+    )
+    .unwrap();
+}
+
+#[test]
+fn launch_selection_is_explicit_and_never_parses_wrapper_text() {
+    for (argument, channel) in [
+        ("linux_arm64_stable", Channel::Arm),
+        ("linux_arm64_publicbeta", Channel::ArmBeta),
+        ("steamdeck_stable", Channel::Deck),
+        ("steamdeck_publicbeta", Channel::DeckBeta),
+    ] {
+        assert_eq!(
+            source::launch_channel(format!("steam\0-nojoy\0-clientbeta\0{argument}\0").as_bytes()),
+            Ok(Some(channel))
+        );
+    }
+    assert_eq!(
+        source::launch_channel(b"steam\0ignored -clientbeta linux_arm64_stable\0"),
+        Ok(None)
+    );
+    for invalid in [
+        "-clientbeta\0",
+        "-clientbeta=linux_arm64_stable\0",
+        "-clientbeta\0unknown\0",
+        "-clientbeta\0steamdeck_stable\0-clientbeta\0linux_arm64_stable\0",
+    ] {
+        assert_eq!(
+            source::launch_channel(invalid.as_bytes()),
+            Err(Status::Managed)
+        );
+    }
+}
+
+#[test]
+fn armada_mirrors_do_not_select_the_endpoint_or_supply_a_missing_build() {
+    let home = tempfile::tempdir().unwrap();
+    let root = installation(home.path());
+    let package = root.join("package");
+    for (channel, marker, argument) in [
+        (Channel::Arm, "steamdeck_stable", "linux_arm64_stable"),
+        (
+            Channel::ArmBeta,
+            "steamdeck_publicbeta",
+            "linux_arm64_publicbeta",
+        ),
+        (Channel::ArmBeta, "steamdeck_beta", "linux_arm64_publicbeta"),
+    ] {
+        fs::write(package.join("beta"), marker).unwrap();
+        let mut process = Command::new("/bin/bash")
+            .args(["-c", "read -r line", "fixture", "-clientbeta", argument])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (mut watch, mut lease) = boot(&root);
+        lease.client = crate::inspect_process(process.id()).unwrap();
+        watch.spawned(process.id());
+        append(
+            &root,
+            &format!(
+                "Downloading manifest: https://client-update.steamstatic.com/{}",
+                channel.manifest()
+            ),
+        );
+        assert_eq!(watch.poll(), Some(Phase::Checking));
+        let current = || inspect(home.path(), Some(&lease), Some(&watch));
+        assert_eq!(current(), Err(Status::Incomplete));
+        write_build(&root, channel, 41);
+        let local = current().unwrap();
+        assert_eq!(local.version, 41);
+        assert_eq!(local.manifest(), channel.manifest());
+        assert_eq!(
+            request(&local, &Route::default())
+                .get_args()
+                .last()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!(
+                "https://client-update.steamstatic.com/{}",
+                channel.manifest()
+            )
+        );
+        fs::remove_file(package.join("beta")).unwrap();
+        assert_eq!(current(), Ok(local.clone()));
+        fs::write(
+            package.join("beta"),
+            if channel == Channel::Arm {
+                "steamdeck_publicbeta"
+            } else {
+                "steamdeck_stable"
+            },
+        )
+        .unwrap();
+        assert_eq!(current(), Err(Status::Managed));
+        fs::write(package.join("beta"), marker).unwrap();
+        fs::remove_file(package.join(format!("{}.manifest", channel.manifest()))).unwrap();
+        drop(process.stdin.take());
+        process.wait().unwrap();
+        assert_eq!(current(), Err(Status::Managed));
+    }
+}
+
+#[test]
+fn same_boot_request_must_agree_with_its_reported_install_and_latest_log() {
+    let home = tempfile::tempdir().unwrap();
+    let root = installation(home.path());
+    let channel = Channel::Arm;
+    let name = channel.manifest();
+    write_build(&root, channel, 42);
+    fs::remove_file(root.join("package/beta")).unwrap();
+    let (mut watch, lease) = boot(&root);
+    append(&root,&format!("Download skipped: /{name} version 44, installed version 41, existing pending version 44"));
+    assert_eq!(watch.poll(), Some(Phase::Pending));
+    let current = |watch: &Watch| inspect(home.path(), Some(&lease), Some(watch));
+    assert_eq!(current(&watch), Err(Status::Managed));
+    write_build(&root, channel, 41);
+    assert_eq!(current(&watch).unwrap().version, 41);
+    append(&root, "unrelated bootstrap diagnostics");
+    assert_eq!(current(&watch).unwrap().version, 41);
+    append(
+        &root,
+        &format!("Downloading manifest: /{}", Channel::Deck.manifest()),
+    );
+    assert_eq!(current(&watch), Err(Status::Managed));
+    assert_eq!(watch.poll(), Some(Phase::Checking));
+    assert_eq!(current(&watch), Err(Status::Managed));
+    assert_eq!(
+        source::selected(
+            &root.join("package"),
+            Channel::Deck,
+            Some(channel),
+            Some(41)
+        ),
+        Err(Status::Managed)
+    );
+}
+
+#[test]
+fn pending_restart_requires_fresh_idle_boot_and_exact_completion_target() {
+    use std::{
+        fs::{File, FileTimes},
+        time::{Duration, SystemTime},
+    };
+    let home = tempfile::tempdir().unwrap();
+    let root = installation(home.path());
+    let name = Channel::Deck.manifest();
+    write_build(&root, Channel::Deck, 41);
+    fs::create_dir_all(root.join("steamapps/downloading")).unwrap();
+    fs::write(
+        root.join("steamapps/libraryfolders.vdf"),
+        format!(
+            r#""libraryfolders" {{ "0" {{ "path" "{}" }} }}"#,
+            root.display()
+        ),
+    )
+    .unwrap();
+    let (mut watch, lease) = boot(&root);
+    append(&root,&format!("Download skipped: /{name} version 44, installed version 41, existing pending version 44"));
+    assert_eq!(watch.poll(), Some(Phase::Pending));
+    let local = inspect(home.path(), Some(&lease), Some(&watch)).unwrap();
+    let offer = || Pending::offer(&lease, &watch, &local);
+    assert!(offer().is_none());
+    for log in ["cloud_log.txt", "content_log.txt"] {
+        File::create(root.join("logs").join(log))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(90)))
+            .unwrap();
+    }
+    let pending = offer().unwrap();
+    assert!(pending.current());
+    fs::write(root.join("logs/cloud_log.txt"), "busy").unwrap();
+    assert!(offer().is_none());
+    append(&root, "Found pending update");
+    assert!(!pending.current());
+    let (mut watch, mut next) = boot(&root);
+    let mut process = Command::new("/bin/bash")
+        .args(["-c", "read -r line"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    next.client = crate::inspect_process(process.id()).unwrap();
+    watch.spawned(process.id());
+    append(&root, &format!("Downloading manifest: /{name}"));
+    append(&root, "Verification complete");
+    assert_eq!(watch.poll(), Some(Phase::Ready));
+    write_build(&root, Channel::Deck, 44);
+    let installed = inspect(home.path(), Some(&next), Some(&watch)).unwrap();
+    assert!(!pending.completed(&next, &watch, &installed));
+    append(&root,&format!("Download skipped: /{name} version 44, installed version 44, existing pending version 0"));
+    assert_eq!(watch.poll(), Some(Phase::Ready));
+    let installed = inspect(home.path(), Some(&next), Some(&watch)).unwrap();
+    assert!(pending.completed(&next, &watch, &installed));
+    assert!(!pending.completed(&lease, &watch, &installed));
+    assert!(!pending.completed(&next, &watch, &local));
+    drop(process.stdin.take());
+    process.wait().unwrap();
+    assert!(!pending.completed(&next, &watch, &installed));
+}

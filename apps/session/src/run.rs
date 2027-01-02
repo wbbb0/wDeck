@@ -790,10 +790,9 @@ impl Steam {
         self.verified.clear();
         // Never retire tasks on a failed census. Invalidate the comparison
         // cache so a successful *identical* census also restores evidence.
-        let census_lost = self
-            .last
-            .take()
-            .is_some_and(|groups| !groups.games.is_empty() || !groups.unassigned_steam.is_empty());
+        let census_lost = self.last.take().is_some_and(|groups| {
+            self.ready || !groups.games.is_empty() || !groups.unassigned_steam.is_empty()
+        });
         if isolation_lost || census_lost {
             let _ = tx.send(Update::SteamProofLost { isolation_lost });
         }

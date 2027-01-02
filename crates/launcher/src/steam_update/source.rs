@@ -82,7 +82,7 @@ pub(super) fn native_channel(package: &Path) -> Result<Channel, Status> {
     }
 }
 
-fn launch_channel(data: &[u8]) -> Result<Option<Channel>, Status> {
+pub(super) fn launch_channel(data: &[u8]) -> Result<Option<Channel>, Status> {
     let mut command = data.split(|b| *b == 0);
     let mut found = None;
     while let Some(arg) = command.next() {
@@ -98,7 +98,7 @@ fn launch_channel(data: &[u8]) -> Result<Option<Channel>, Status> {
     Ok(found)
 }
 
-fn selected(
+pub(super) fn selected(
     package: &Path,
     request: Channel,
     explicit: Option<Channel>,
@@ -210,7 +210,17 @@ pub fn inspect(
 ) -> Result<Local, Status> {
     let root = match state_at(home) {
         SteamRootState::Ready(root) => root,
-        SteamRootState::Absent => return Err(Status::Absent),
+        SteamRootState::Absent => {
+            if !gamescope_x86()
+                && [".steam/steam", ".local/share/Steam"].iter().any(|path| {
+                    !fs::symlink_metadata(home.join(path))
+                        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                })
+            {
+                return Err(Status::Managed);
+            }
+            return Err(Status::Absent);
+        }
         SteamRootState::Unavailable(_) => return Err(Status::Managed),
     };
     let package = root.path().join("package");
@@ -262,6 +272,20 @@ impl Pending {
             local: local.clone(),
         })
     }
+    /// Require a new managed boot to report this precise installed target.
+    /// A ready client or a changed build number alone is inconclusive.
+    pub fn completed(&self, lease: &SteamClientLease, watch: &Watch, local: &Local) -> bool {
+        self.lease.client != lease.client
+            && self.lease.root == lease.root
+            && self.local.root == local.root
+            && self.local.manifest == local.manifest
+            && self.watch.pending == Some(local.version)
+            && watch.installed == Some(local.version)
+            && watch.pending.is_none()
+            && watch.request == self.watch.request
+            && live_channel(lease, watch).is_ok_and(|c| c.manifest() == local.manifest)
+    }
+
     pub fn current(&self) -> bool {
         let root = &self.lease.root;
         SteamRoot::capture(root.path()).as_ref().ok() == Some(root)

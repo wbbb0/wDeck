@@ -28,9 +28,15 @@ const TRAILER: usize = 8;
 pub struct Local {
     pub version: u64,
     pub channel: String,
-    pub manifest: &'static str,
+    manifest: &'static str,
     root: SteamRoot,
     native: bool,
+}
+
+impl Local {
+    pub fn manifest(&self) -> &'static str {
+        self.manifest
+    }
 }
 
 fn version(data: &[u8], native: bool) -> Option<u64> {

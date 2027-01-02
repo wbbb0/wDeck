@@ -42,6 +42,7 @@ pub struct Watch {
     pid: Option<u32>,
     file: Option<(u64, u64)>,
     offset: u64,
+    modified: Option<std::time::SystemTime>,
     skip_partial: bool,
     conflict: bool,
     pub(super) request: Option<Channel>,
@@ -63,6 +64,7 @@ impl Watch {
             pid: None,
             file: None,
             offset: 0,
+            modified: None,
             skip_partial: false,
             conflict,
             request: None,
@@ -74,6 +76,7 @@ impl Watch {
                 watch.file = Some(identity(&meta));
                 watch.conflict = false;
                 watch.offset = meta.len();
+                watch.modified = meta.modified().ok();
                 let mut last = [0];
                 if watch.offset > 0 {
                     watch.skip_partial = f.seek(SeekFrom::Start(watch.offset - 1)).is_err()
@@ -94,15 +97,30 @@ impl Watch {
             && self.generation == lease.generation
             && self.root == lease.root
             && (crate::gamescope_x86() || self.pid == Some(lease.client.pid))
-            && regular_file(&self.path)
-                .and_then(|f| f.metadata())
-                .is_ok_and(|m| Some(identity(&m)) == self.file && m.len() == self.offset)
+            && self.unchanged()
+    }
+
+    fn unchanged(&self) -> bool {
+        // A diagnostic unrelated to the updater may follow the last event.
+        // Re-read only the bounded suffix. A new event, replacement or
+        // incomplete line requires a fresh observation, including at close.
+        let mut current = self.clone();
+        if current.poll().is_some() || current.conflict {
+            return false;
+        }
+        std::fs::symlink_metadata(&current.path).is_ok_and(|m| {
+            m.is_file()
+                && Some(identity(&m)) == current.file
+                && m.len() == current.offset
+                && m.modified().ok() == current.modified
+        })
     }
 
     fn observe(&mut self, message: &str) {
         let (name, skipped) = if let Some(url) = message.strip_prefix("Downloading manifest: ") {
             (url.rsplit('/').next().unwrap_or(""), None)
-        } else if let Some(record) = message.strip_prefix("Download skipped: /") {
+        } else if message.starts_with("Download skipped: /steam_client_") {
+            let record = &message["Download skipped: /".len()..];
             let Some((name, values)) = record.split_once(" version ") else {
                 self.conflict = true;
                 return;
@@ -124,6 +142,9 @@ impl Watch {
                 self.conflict = true;
                 return;
             };
+            if self.installed.is_some_and(|old| old != installed) || installed == 0 {
+                self.conflict = true;
+            }
             self.installed = Some(installed);
             if pending == target && pending > installed {
                 self.pending = Some(pending);
@@ -145,8 +166,12 @@ impl Watch {
             self.skip_partial = false;
         }
         if self.offset == meta.len() {
+            if self.modified.is_some() && meta.modified().ok() != self.modified {
+                self.conflict = true;
+            }
             return None;
         }
+        self.modified = meta.modified().ok();
         if meta.len() - self.offset > MAX_READ {
             self.conflict = true;
             self.offset = meta.len() - MAX_READ;

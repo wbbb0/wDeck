@@ -342,7 +342,7 @@ fn identity(source: &str, r: &NetworkRoute) -> String {
     format!("{:x}", h.finalize())
 }
 fn client_key(l: &steam::Local) -> String {
-    format!("{}|{}", l.manifest, l.version)
+    format!("{}|{}", l.manifest(), l.version)
 }
 
 fn system_key(l: &os::Local) -> String {
@@ -463,7 +463,7 @@ pub(super) struct Center {
     observation: client::Observation,
     pub steam_status: steam::Status,
     pub phase: Option<Phase>,
-    pub restart: Option<Instant>,
+    pub restart: Option<(Instant, Box<SteamRestart>)>,
 }
 impl Center {
     pub fn new(db: &rusqlite::Connection, managed: bool) -> Self {
@@ -959,7 +959,7 @@ impl Center {
                 Reply::Job(work_epoch, result, stopped)
             });
         }
-        if self.restart.is_some_and(|t| t <= now) {
+        if self.restart.as_ref().is_some_and(|(t, _)| *t <= now) {
             self.restart = None;
         }
     }
@@ -1153,6 +1153,7 @@ impl Core {
                         status,
                         restart,
                         report: r,
+                        completed,
                     } = *inspection;
                     let old = u.latest();
                     let old_source = u.client.local.as_ref().map(client_key);
@@ -1177,9 +1178,17 @@ impl Core {
                     let pending = restart.is_some() && u.observation.restart != restart;
                     u.observation.restart = restart;
                     if local {
+                        // Re-entry can race an out-of-process route change.
+                        // Never show the old check before its route is rebound.
+                        u.client.key.clear();
                         u.refresh_cached_routes();
                     }
-                    if u.notify() && pending {
+                    if let Some(version) = completed {
+                        u.observation.expected = None;
+                        if u.notify() {
+                            notice = Some((false, format!("Steam 已更新至 {version}")));
+                        }
+                    } else if u.notify() && pending {
                         notice = Some((false, "Steam 已下载更新，可在空闲时重启客户端".into()));
                     } else if save && u.notify() && u.phase != Some(Phase::Pending) {
                         if let Some(version) = u.latest().filter(|v| {
@@ -1254,6 +1263,7 @@ impl Core {
                 Some(View::Updates(
                     Screen::Hub
                         | Screen::Steam
+                        | Screen::RestartSteam(_)
                         | Screen::Armada
                         | Screen::Frontend
                         | Screen::Components
@@ -1274,3 +1284,5 @@ impl Core {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{local_client, native_fixture};

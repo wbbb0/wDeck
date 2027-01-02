@@ -42,7 +42,7 @@ impl Drop for Finished {
 struct Running {
     scope: Arc<Scope>,
     server: Arc<Server>,
-    watch: Watch,
+    watch: Option<Watch>,
     media: Arc<Media>,
     saves: Option<Arc<wdeck_share::saves::Saves>>,
     inbox: Option<Arc<Inbox>>,
@@ -53,28 +53,53 @@ impl Drop for Running {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Network {
     Lan(Link),
     Ap(HotspotTarget),
 }
 impl Network {
-    fn description(&self) -> (String, String) {
+    fn label(&self) -> String {
         match self {
-            Self::Lan(l) => (format!("lan-{}-{}", l.index, l.address), l.label()),
-            Self::Ap(t) => (
-                format!("ap-{}", t.interface),
-                format!(
-                    "临时热点 · {}{}",
-                    t.interface,
-                    if t.connected {
-                        "（断开当前无线）"
-                    } else {
-                        ""
-                    }
-                ),
+            Self::Lan(l) => l.label(),
+            Self::Ap(t) => format!(
+                "临时热点 · {}{}",
+                t.interface,
+                if t.connected {
+                    "（断开当前无线）"
+                } else {
+                    ""
+                }
             ),
         }
+    }
+
+    fn choose(
+        options: &[Self],
+        requested: Option<&Self>,
+        initial: bool,
+        gallery: bool,
+    ) -> Option<usize> {
+        if initial {
+            let mut lan = options
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| matches!(n, Self::Lan(_)));
+            let first = lan.next()?.0;
+            return (gallery || lan.next().is_none()).then_some(first);
+        }
+        let requested = requested?;
+        options.iter().position(|n| n == requested)
+    }
+}
+
+// A hotspot already owns a monitor for AP mode. The ordinary LAN monitor
+// would require station mode on this same interface and reject the AP.
+fn network_valid(watch: &mut Option<Watch>, ap: Option<&mut Hotspot>) -> bool {
+    match (watch, ap) {
+        (Some(w), None) => w.valid(),
+        (None, Some(h)) => h.valid(),
+        _ => false,
     }
 }
 
@@ -116,8 +141,12 @@ impl Session {
         }
     }
 
-    fn listen(&self, link: &Link) -> wdeck_share::Result<Running> {
-        let mut watch = Watch::start(link).map_err(|_| Failure::Expired)?;
+    fn listen(&self, link: &Link, mut ap: Option<&mut Hotspot>) -> wdeck_share::Result<Running> {
+        let mut watch = if ap.is_none() {
+            Some(Watch::start(link).map_err(|_| Failure::Expired)?)
+        } else {
+            None
+        };
         let auth = Arc::new(Authority {
             gate: self.gate.clone(),
             generation: Arc::new(AtomicBool::new(true)),
@@ -199,7 +228,7 @@ impl Session {
                 Some(saves),
             )
         };
-        if !watch.valid() || !self.gate.open() {
+        if !network_valid(&mut watch, ap.as_deref_mut()) || !self.gate.open() {
             return Err(Failure::Expired);
         }
         let scope = Arc::new(scope);
@@ -226,7 +255,7 @@ impl Session {
         );
         {
             let mut current = self.gate.server.lock().unwrap();
-            if !self.gate.open() || !watch.valid() {
+            if !self.gate.open() || !network_valid(&mut watch, ap) {
                 return Err(Failure::Expired);
             }
             *current = Some((Arc::downgrade(&server), Arc::downgrade(&scope)));
@@ -248,6 +277,7 @@ impl Session {
         };
         let mut requested = None;
         let mut initial = true;
+        let mut revision = 0_u64;
         while self.gate.open() {
             let mut options: Vec<_> = links::list()
                 .unwrap_or_default()
@@ -259,18 +289,23 @@ impl Session {
                     options.extend(targets.into_iter().map(Network::Ap));
                 }
             }
-            view.networks = options.iter().map(Network::description).collect();
-            let choice = if initial {
-                let mut lan = options.iter().filter(|n| matches!(n, Network::Lan(_)));
-                let first = lan.next();
-                first.filter(|_| self.selection.is_some() || lan.next().is_none())
-            } else {
-                options
-                    .iter()
-                    .find(|n| Some(n.description().0) == requested)
-            };
+            revision = revision.wrapping_add(1);
+            view.networks = options
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (format!("{revision}-{i}"), n.label()))
+                .collect();
+            let selected = Network::choose(
+                &options,
+                requested.as_ref(),
+                initial,
+                self.selection.is_some(),
+            );
+            let choice = selected.map(|i| &options[i]);
             initial = false;
-            view.selected = choice.map(|n| n.description().0).unwrap_or_default();
+            view.selected = selected
+                .map(|i| view.networks[i].0.clone())
+                .unwrap_or_default();
             if view.selected.is_empty() {
                 view.networks
                     .insert(0, (String::new(), "请选择网络".into()))
@@ -300,7 +335,7 @@ impl Session {
                 }
             };
             if let Some(link) = link {
-                match self.listen(&link) {
+                match self.listen(&link, ap.as_mut()) {
                     Ok(run) => {
                         view.note = "关闭此页将停止共享".into();
                         view.address = run.server.url().to_owned();
@@ -334,10 +369,7 @@ impl Session {
             requested = None;
             while self.gate.open() {
                 if let Some(run) = current.as_mut() {
-                    if !run.watch.valid()
-                        || !run.server.running()
-                        || ap.as_mut().is_some_and(|h| !h.valid())
-                    {
+                    if !run.server.running() || !network_valid(&mut run.watch, ap.as_mut()) {
                         lost = true;
                         break;
                     }
@@ -379,8 +411,15 @@ impl Session {
                     last = Some(view.clone());
                 }
                 match self.rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(Action::Network(key)) if view.networks.iter().any(|(k, _)| k == &key) => {
-                        requested = Some(key);
+                    Ok(Action::Network(key)) => {
+                        let Some((i, _)) = options
+                            .iter()
+                            .enumerate()
+                            .find(|(i, _)| key == format!("{revision}-{i}"))
+                        else {
+                            continue;
+                        };
+                        requested = Some(options[i].clone());
                         break;
                     }
                     Ok(Action::Cancel(group)) => {
@@ -407,9 +446,43 @@ impl Session {
                     !lost && (self.gate.open() || self.gate.restore.load(Ordering::Acquire)),
                 )
             }
-            if requested.is_none() {
+            if requested.is_none() && !lost {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn link(index: u32, generation: &str) -> Network {
+        Network::Lan(
+            serde_json::from_value(serde_json::json!({
+                "interface":"lan","index":index,"address":"192.0.2.1","wireless":true,
+                "generation":generation,"device":"device"
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn network_choice_is_bound_to_the_observed_connection() {
+        let a = link(1, "one");
+        let changed = link(1, "two");
+        let other = link(2, "three");
+        assert_eq!(
+            Network::choose(std::slice::from_ref(&a), None, true, false),
+            Some(0)
+        );
+        let options = [other, changed];
+        assert_eq!(Network::choose(&options, None, true, false), None);
+        assert_eq!(Network::choose(&options, None, true, true), Some(0));
+        assert_eq!(Network::choose(&options, Some(&a), false, false), None);
+        assert_eq!(
+            Network::choose(&options, Some(&options[1]), false, false),
+            Some(1)
+        );
+        assert!(!network_valid(&mut None, None));
     }
 }

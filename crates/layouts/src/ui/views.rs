@@ -230,7 +230,10 @@ impl Layouts {
             Some(_) => "记住本次选择。以后可在游戏菜单中更改。",
         }
         .into();
-        m.button("layout.new", "新增预设", Action::Open(View::NewLayout));
+        m.add(
+            Field::new("layout.new", "新增预设").child(),
+            Action::Open(View::NewLayout),
+        );
         m.add(
             Field::new("layout.launch", "保存并启动")
                 .confirm(Emphasis::Primary)

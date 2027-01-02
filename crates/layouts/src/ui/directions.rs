@@ -234,9 +234,8 @@ impl Layouts {
             model.add(field, Action::Direction(DirectionEdit::Step(button)));
         }
         if self.direction_pad().is_some() {
-            model.button(
-                "layout.instruction.record",
-                "用十字键录制",
+            model.add(
+                Field::new("layout.instruction.record", "用十字键录制").child(),
                 Action::Direction(DirectionEdit::Record),
             );
         }

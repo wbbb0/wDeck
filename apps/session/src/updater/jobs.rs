@@ -12,11 +12,12 @@ pub(super) enum Change {
 impl Center {
     pub(super) fn observe_job(
         &mut self,
+        epoch: u64,
         result: Result<Option<os::Job>, String>,
         stopped: bool,
     ) -> Change {
         self.polling = false;
-        if self.submitting {
+        if self.submitting || epoch != self.work_epoch {
             return Change::None;
         }
         // No periodic work while idle. Startup, a manual visit and submission

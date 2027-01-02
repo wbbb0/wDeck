@@ -304,10 +304,32 @@ fn transport_evidence_requires_the_same_source_route_and_generation() {
     assert!(rejected.proxy.is_none());
 }
 
+fn local_client() -> steam::Local {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".local/share/Steam");
+    let package = root.join("package");
+    fs::create_dir_all(&package).unwrap();
+    let (name, platform) = if wdeck_launcher::gamescope_x86() {
+        fs::create_dir(root.join("steamapps")).unwrap();
+        ("steam_client_ubuntu12", "ubuntu12")
+    } else {
+        fs::write(package.join("beta"), "steamdeck_stable").unwrap();
+        ("steam_client_steamdeck_stable_linuxarm64", "linuxarm64")
+    };
+    fs::write(package.join(format!("{name}.installed")), "VERSION=3").unwrap();
+    fs::write(
+        package.join(format!("{name}.manifest")),
+        format!(r#""{platform}" {{ "version" "41" }}"#),
+    )
+    .unwrap();
+    steam::local(home.path()).unwrap()
+}
+
 #[test]
 fn restored_route_reuses_only_the_matching_persisted_result() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     let mut center = Center::for_platform(&db, false, true);
+    center.client.local = Some(local_client());
     let now = db::now();
     center.prefs.client = Some(Cache {
         key: "home".into(),
@@ -315,19 +337,20 @@ fn restored_route_reuses_only_the_matching_persisted_result() {
         result: 42,
     });
     center.client.last_attempt = now;
-    let keys = |revision, epoch, key: &str| Keys {
-        revision,
-        epoch,
-        client: Some(key.into()),
+    let keys = |generation, key: &str| Keys {
+        revision: 0,
+        epoch: 0,
+        client: Some((generation, key.into())),
         system: None,
     };
-    center.restore_keys(keys(0, 0, "home"));
+    center.restore_keys(keys(0, "home"));
     assert_eq!(center.latest(), Some(42));
-    center.invalidate(false, true);
-    center.restore_keys(keys(1, 0, "away"));
+    center.client.invalidate();
+    center.restore_keys(keys(0, "home"));
     assert_eq!(center.latest(), None);
-    center.invalidate(false, true);
-    center.restore_keys(keys(2, 0, "home"));
+    center.restore_keys(keys(1, "away"));
+    assert_eq!(center.latest(), None);
+    center.restore_keys(keys(1, "home"));
     assert_eq!(center.latest(), Some(42));
     assert_eq!(center.client.last_attempt, now);
     assert!(!center.client.busy());
@@ -414,16 +437,8 @@ fn status_poll_and_sleep_guards_follow_the_task_not_the_visible_page() {
     assert!(!c.prevent_sleep());
 }
 
-#[test]
-fn ally_never_probes_armada_while_managed_steam_checks_and_guards_continue() {
-    let db = rusqlite::Connection::open_in_memory().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let mut center = Center::for_platform(&db, true, false);
-    center.writable = true;
-    assert!(!center.armada_supported());
-    assert!(center.next_job.is_none());
-    center.prefs.deployment = Some("an old Armada target".into());
-    let local = os::Local {
+fn system_fixture() -> os::Local {
+    os::Local {
         current: "1".into(),
         digest: "current".into(),
         channel: "stable".into(),
@@ -435,7 +450,147 @@ fn ally_never_probes_armada_while_managed_steam_checks_and_guards_continue() {
         channels: vec!["stable".into(), "preview".into()],
         repository: "fixture".into(),
         helper: true,
+    }
+}
+
+fn install_fixture() -> (Center, Proposal) {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let mut c = Center::for_platform(&db, true, true);
+    c.writable = true;
+    let local = system_fixture();
+    let candidate = os::Candidate {
+        version: "2".into(),
+        digest: "B".into(),
+        channel: local.channel.clone(),
+        repository: local.repository.clone(),
+        booted: local.digest.clone(),
+        download_bytes: Some(50),
+        free_bytes: Some(100),
+        enough_space: Some(true),
+        available: true,
     };
+    let key = identity(&system_key(&local), &NetworkRoute::default());
+    c.system.local = Some(local.clone());
+    c.system.key.clone_from(&key);
+    c.prefs.system = Some(Cache {
+        key: key.clone(),
+        at: db::now(),
+        result: candidate.clone(),
+    });
+    (
+        c,
+        Proposal {
+            local,
+            key,
+            action: os::Action::Install(candidate),
+        },
+    )
+}
+
+#[test]
+fn stale_route_key_cannot_rebind_another_local_snapshot() {
+    let peer = local_client();
+    for current in [
+        None,
+        Some(os::Local {
+            digest: "other".into(),
+            ..system_fixture()
+        }),
+        Some(system_fixture()),
+    ] {
+        let (mut c, proposal) = install_fixture();
+        c.system.key.clear();
+        c.client.local = Some(peer.clone());
+        c.prefs.client = Some(Cache {
+            key: "peer".into(),
+            at: db::now(),
+            result: 42,
+        });
+        let keys = Keys {
+            revision: 0,
+            epoch: 0,
+            system: Some((c.system.generation, proposal.key)),
+            client: Some((c.client.generation, "peer".into())),
+        };
+        assert!(c.system.begin(Request::Check));
+        c.system.accept(
+            c.system.generation,
+            &mut c.prefs.system,
+            Report {
+                local: current,
+                key: String::new(),
+                online: Err("source unavailable".into()),
+                proxy: None,
+            },
+        );
+        c.restore_keys(keys);
+        assert_eq!(c.latest(), Some(42));
+        assert!(c.candidate().is_none());
+        assert!(c.system.key.is_empty());
+        assert!(c.prefs.system.is_some());
+    }
+}
+
+#[test]
+fn stale_confirmation_requires_the_current_install_offer() {
+    let (mut c, proposal) = install_fixture();
+    assert!(c.proposal_current(&proposal));
+    c.prefs.system.as_mut().unwrap().result.digest = "C".into();
+    assert!(!c.proposal_current(&proposal));
+    c.submit(proposal);
+    assert!(!c.submitting && !c.job_error.is_empty());
+    assert!(c.rx.try_recv().is_err());
+    let (mut c, proposal) = install_fixture();
+    c.prefs.system.as_mut().unwrap().result.enough_space = Some(false);
+    assert!(!c.proposal_current(&proposal));
+    let mut denied = proposal.clone();
+    denied.action = os::Action::Install(c.candidate().unwrap().clone());
+    assert!(!c.proposal_current(&denied));
+    let (mut c, proposal) = install_fixture();
+    c.system.error = "offline".into();
+    assert!(!c.proposal_current(&proposal));
+    c.system.error.clear();
+    c.prefs.system = None;
+    assert!(!c.proposal_current(&proposal));
+}
+
+#[test]
+fn stale_job_poll_cannot_finish_a_later_submission() {
+    let (mut c, _) = install_fixture();
+    c.polling = true;
+    let old = c.work_epoch;
+    c.work_epoch += 1;
+    c.expected = Some("new".into());
+    let due = Some(Instant::now());
+    c.next_job = due;
+    let card = c.work_card().unwrap().id;
+    assert_eq!(
+        c.observe_job(old, job("old", "running", "install"), true),
+        jobs::Change::None
+    );
+    assert!(!c.polling);
+    assert_eq!(c.next_job, due);
+    assert_eq!(c.expected.as_deref(), Some("new"));
+    assert_eq!(c.work_card().unwrap().id, card);
+    assert!(c.prevent_sleep() && c.job_error.is_empty());
+    assert_eq!(
+        c.observe_job(c.work_epoch, job("new", "running", "install"), false),
+        jobs::Change::Progress
+    );
+    assert_eq!(c.job.as_ref().unwrap().id, "new");
+    assert!(c.prevent_sleep());
+}
+
+#[test]
+fn ally_never_probes_armada_while_managed_steam_checks_and_guards_continue() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut center = Center::for_platform(&db, true, false);
+    center.writable = true;
+    assert!(!center.armada_supported());
+    assert!(center.next_job.is_none());
+    center.prefs.deployment = Some("an old Armada target".into());
+    let local = system_fixture();
     center.system.local = Some(local.clone());
     center.system.key = "fixture".into();
     center.os_probe(Request::Check);
@@ -481,17 +636,17 @@ fn only_the_accepted_receipt_can_complete_or_refresh_the_channel() {
     let mut c = Center::for_platform(&db, false, true);
     c.expected = Some("new".into());
     assert_eq!(
-        c.observe_job(job("old", "done", "channel"), false),
+        c.observe_job(c.work_epoch, job("old", "done", "channel"), false),
         Change::Progress
     );
     assert!(c.active());
     assert_eq!(
-        c.observe_job(job("new", "running", "channel"), false),
+        c.observe_job(c.work_epoch, job("new", "running", "channel"), false),
         Change::Progress
     );
     assert!(c.active());
     assert!(matches!(
-        c.observe_job(job("new", "done", "channel"), false),
+        c.observe_job(c.work_epoch, job("new", "done", "channel"), false),
         Change::Finished {
             refresh: Request::Check,
             ..
@@ -499,7 +654,7 @@ fn only_the_accepted_receipt_can_complete_or_refresh_the_channel() {
     ));
     assert!(!c.active() && c.next_job.is_none());
     assert_eq!(
-        c.observe_job(job("new", "done", "channel"), false),
+        c.observe_job(c.work_epoch, job("new", "done", "channel"), false),
         Change::None
     );
 }
@@ -507,16 +662,16 @@ fn only_the_accepted_receipt_can_complete_or_refresh_the_channel() {
 fn armada_card_follows_one_run_and_never_reopens_a_later_job() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     let mut c = Center::for_platform(&db, false, true);
-    c.observe_job(job("first", "running", "install"), false);
+    c.observe_job(c.work_epoch, job("first", "running", "install"), false);
     let id = c.work_card().unwrap().id;
     let entry = c.work_target(&id).unwrap();
     c.job.as_mut().unwrap().progress = Some(82);
     assert_eq!(c.work_card().unwrap().id, id);
     assert_eq!(c.work_target(&id), Some(entry));
-    c.observe_job(job("first", "done", "install"), false);
+    c.observe_job(c.work_epoch, job("first", "done", "install"), false);
     assert!(c.work_card().is_none());
     assert!(c.work_target(&id).is_none());
-    c.observe_job(job("second", "running", "install"), false);
+    c.observe_job(c.work_epoch, job("second", "running", "install"), false);
     assert_ne!(c.work_card().unwrap().id, id);
     assert!(c.work_target(&id).is_none());
     assert!(!c.current_target(entry));
@@ -527,18 +682,18 @@ fn recovering_a_running_task_waits_for_independent_service_verification() {
     use jobs::Change;
     let db = rusqlite::Connection::open_in_memory().unwrap();
     let mut c = Center::for_platform(&db, false, true);
-    c.observe_job(job("session-a", "running", "install"), false);
+    c.observe_job(c.work_epoch, job("session-a", "running", "install"), false);
     assert!(c.active());
-    c.observe_job(Ok(None), false);
+    c.observe_job(c.work_epoch, Ok(None), false);
     assert!(c.prevent_sleep());
     assert!(matches!(
-        c.observe_job(job("session-a", "running", "install"), true),
+        c.observe_job(c.work_epoch, job("session-a", "running", "install"), true),
         Change::Finished {
             refresh: Request::Local,
             ..
         }
     ));
     assert!(!c.active() && !c.job_error.is_empty());
-    c.observe_job(job("session-a", "running", "install"), true);
+    c.observe_job(c.work_epoch, job("session-a", "running", "install"), true);
     assert!(!c.active() && c.next_job.is_none());
 }

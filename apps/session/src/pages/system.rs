@@ -665,7 +665,10 @@ impl Core {
                 .value(state)
                 .unavailable_if(pending.is_some(), "正在应用…")
         } else {
-            field.value(state)
+            // Only the status is read-only. Keep the detail arrow enabled.
+            let mut field = field.value(state);
+            field.control = Control::Read;
+            field
         }
     }
 

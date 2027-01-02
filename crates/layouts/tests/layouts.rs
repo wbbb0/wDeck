@@ -2164,7 +2164,10 @@ fn first_launch_is_transactional_and_new_preset_returns_selected() {
     let mut ui = Layouts::default().with_native(true);
     assert!(ui.needs_choice(&db, &id).unwrap());
     let mut p = ui.open_launch(&db, &id).unwrap().page.unwrap();
+    assert_eq!(field(&p, "layout.new").control, Control::Link);
+    assert_eq!(field(&p, "layout.launch").control, Control::Action);
     edit(&mut ui, &db, &mut p, "layout.new", "");
+    assert_eq!(p.id, "layout.create");
     edit(&mut ui, &db, &mut p, "layout.name", "Cancelled");
     edit(&mut ui, &db, &mut p, "layout.back", "");
     edit(&mut ui, &db, &mut p, "layout.back", "");

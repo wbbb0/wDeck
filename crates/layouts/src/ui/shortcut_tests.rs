@@ -1,6 +1,6 @@
 use super::*;
 use wdeck_input::SystemAction;
-use wdeck_protocol::{STEAM_APP_ID, SYSTEM_MONITOR_ID};
+use wdeck_protocol::{Control, STEAM_APP_ID, SYSTEM_MONITOR_ID};
 
 const SWITCH: &str = "layout.binding.system.SwitchApplication";
 const KEYBOARD: Binding = Binding::System {
@@ -621,7 +621,19 @@ fn instruction_recording_lives_for_one_observation_and_never_edits_the_saved_tab
     e.sample(add(2, "inputplumber:xb360"));
     assert!(e.page.field("layout.instruction.record").is_none());
     e.sample(add(3, "inputplumber:keyboard"));
+    for key in ["layout.instruction.record", "layout.instruction.target"] {
+        assert_eq!(e.page.field(key).unwrap().control, Control::Link);
+    }
+    assert_eq!(
+        e.page.field("layout.instruction.Up").unwrap().control,
+        Control::Action
+    );
     let first = e.record();
+    assert_eq!(e.page.id, "layout.recording");
+    assert_eq!(
+        e.page.field("layout.recording.finish").unwrap().control,
+        Control::Action
+    );
     assert_eq!(first.device, 2);
     e.press(first, Right);
     assert!(e.press(first, South).page.is_none());
@@ -630,6 +642,7 @@ fn instruction_recording_lives_for_one_observation_and_never_edits_the_saved_tab
     assert!(
         matches!(cancel.commands.as_slice(),[InputCommand::StopObservation(old)] if *old==first)
     );
+    assert_eq!(e.page.id, "layout.instruction");
     assert_eq!(e.page.note, initial);
     let second = e.record();
     assert!(second.generation > first.generation);

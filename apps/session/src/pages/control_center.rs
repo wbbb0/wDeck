@@ -193,6 +193,8 @@ mod tests {
         });
         core.focus.confirmed = true;
         core.pages.shelf = ShelfTab::Controls;
+        core.control.snapshot.wifi = Some(true);
+        core.control.snapshot.bluetooth = Some(false);
         core.open_shelf(None)?;
         let first = core.pages.permits[&shell].wire.revision;
         core.quick_details(shell, first, "quiet")?;
@@ -263,6 +265,18 @@ mod tests {
         );
         core.quick_details(shell, first, "quick.hud")?;
         assert_eq!(core.pages.expanded_control(), None);
+
+        let controls = &core.pages.permits[&shell].wire;
+        for key in ["quick.wifi", "quick.bluetooth", "quick.mute"] {
+            let field = controls.field(key).unwrap();
+            assert_eq!(field.control, Control::Read);
+            assert!(!field.disabled && !field.details.is_empty());
+            for value in ["", "true", "false"] {
+                assert!(!controls.accepts(controls.revision, key, value));
+            }
+        }
+        core.quick_details(shell, controls.revision, "quick.wifi")?;
+        assert_eq!(core.pages.view(shell), Some(View::Device("wifi".into())));
         Ok(())
     }
 

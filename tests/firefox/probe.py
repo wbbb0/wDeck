@@ -12,43 +12,71 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
 import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from driver import check, emit, firefox, until
-from site_fixture import BROWSER, DOCUMENTS, RULES, body, counts, site
+from site_fixture import ATTACHMENTS, BROWSER, DOCUMENTS, body, counts, site
 
 ACTOR = "pages::download::tests::connection::probe::firefox_headers_owner"
-SAVED = ("browser", "legacy", "closed", "both", "external")
+OBSERVER = "observer@wdeck.invalid"
 EXT = "downloads@wdeck.local"
 
 
-def package(root, s, observe, blocking=True):
+def observer(root, s, observe, blocking=False):
     permissions = ["webRequest"]
     if blocking:
         permissions.append("webRequestBlocking")
-    if not observe:
-        permissions.append("nativeMessaging")
     manifest = {
         "manifest_version": 3, "name": "Local attachment test", "version": "1.0",
-        "browser_specific_settings": {"gecko": {"id": EXT, "strict_min_version": "140.0",
+        "browser_specific_settings": {"gecko": {"id": OBSERVER, "strict_min_version": "140.0",
             "data_collection_permissions": {"required": ["browsingActivity", "websiteContent", "websiteActivity"]}}},
         "incognito": "not_allowed", "permissions": permissions,
         "host_permissions": ["http://127.0.0.1/*"],
         "background": {"scripts": ["fixture.js", "headers.js"]},
     }
-    config = dict(base=s.base, cdn=s.cdn, cases=RULES + BROWSER + DOCUMENTS, observe=observe, blocking=blocking,
-                  profile=str(uuid.uuid4()), epoch=str(uuid.uuid4()))
+    config = dict(base=s.base, cdn=s.cdn, cases=ATTACHMENTS + BROWSER + DOCUMENTS,
+                  observe=observe, blocking=blocking)
     xpi = root / ("test.xpi" if blocking else "nonblocking.xpi")
     with zipfile.ZipFile(xpi, "w") as z:
         z.writestr("manifest.json", json.dumps(manifest))
         z.writestr("fixture.js", "const fixture = " + json.dumps(config) + ";")
         z.write(HERE / "headers.js", "headers.js")
-        z.writestr("control.html", '<button id="pause">Pause</button><button id="resume">Resume</button>'
-                   '<button id="idle">Idle</button><script src="control.js"></script>')
-        z.writestr("control.js", 'document.onclick = e => browser.runtime.sendMessage(e.target.id);')
+    return xpi
+
+
+def package(root, source, major="3"):
+    # The production script files and manifest are copied byte for byte.
+    # Only this temporary, unsigned test archive includes a permission button.
+    manifest = json.loads((source / "manifest.json").read_bytes())
+    check(manifest["version"].split(".")[0] == major and manifest["incognito"] == "not_allowed",
+          "unexpected Firefox source version")
+    xpi = root / ("production-" + major + ".xpi")
+    with zipfile.ZipFile(xpi, "w") as z:
+        for name in ("manifest.json", "pause.js" if major == "3" else "downloads.js", "capture.js", "background.js",
+                     "panel.html", "panel.css", "panel.js"):
+            z.write(source / name, name)
+        z.writestr("control.html", '<button id="grant">Grant</button><button id="remove">Revoke</button>'
+                   '<button id="audit">Audit</button>'
+                   '<script src="control.js"></script>')
+        z.writestr("control.js", """
+          const origins = ["http://127.0.0.1/*"];
+          document.onclick = async event => {
+            if (event.target.id === "grant") {
+              await browser.permissions.request({origins});
+              const {profile, epoch} = await browser.storage.local.get(["profile", "epoch"]);
+              if (profile && epoch) await browser.storage.local.set({fixtureProfile: profile});
+            } else if (event.target.id === "audit") {
+              const old = await browser.storage.local.get(["profile", "epoch", "fixtureProfile"]);
+              if (!old.profile || old.profile !== old.fixtureProfile || old.epoch) {
+                document.title = "migration failed";
+                return;
+              }
+            } else await browser.permissions.remove({origins});
+            document.title = await browser.permissions.contains({origins}) ? "on" : "off";
+          };
+        """)
     return xpi
 
 
@@ -93,7 +121,7 @@ def observe(m, s, out, xpi):
     evidence(s, "tiny")
     emit("nonblocking", saved=True)
     reset(s, "tiny")
-    reload_extension(m, s, xpi)
+    install_observer(m, s, xpi)
     for name in ("tiny", "direct.zip", "unknown", "redirect", "page", "login", "preview", "post", "script"):
         page(m, s)
         m.click(name)
@@ -115,6 +143,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--idle", action="store_true", help="also wait for real MV3 event-page suspension")
     parser.add_argument("--firefox", type=Path, required=True)
+    parser.add_argument("--source", type=Path,
+                        default=HERE.parents[1] / "apps/session/src/downloads/firefox/extension")
+    parser.add_argument("--previous", type=Path, help="also upgrade a disposable copy of the v2 extension")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--actor", type=Path)
     group.add_argument("--observe", action="store_true", help="API-only check without the native bridge")
@@ -125,16 +156,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ff-") as tmp, contextlib.ExitStack() as stack:
         root = Path(tmp).resolve()
         s = site(stack)
-        xpi = package(root, s, args.observe)
-        actor = None if args.observe else stack.enter_context(receiver(root, args.actor.resolve(), s))
-        paths = actor.paths if actor else None
-        with firefox(root, s, args.firefox.resolve(), paths) as m:
-            reload_extension(m, s, package(root, s, True, False) if args.observe else xpi)
+        actor = None if args.observe else stack.enter_context(receiver(root, args.actor.resolve()))
+        with firefox(root, s, args.firefox.resolve(), actor.paths if actor else None) as m:
+            install_observer(m, s, observer(root, s, args.observe))
             page(m, s)
             if args.observe:
-                observe(m, s, root / "out", xpi)
+                observe(m, s, root / "out", observer(root, s, True, True))
             else:
-                exercise(m, s, actor, root / "out", xpi, args.idle)
+                if args.previous:
+                    previous = package(root, args.previous, "2")
+                    check(m.call("Addon:Install", path=str(previous), temporary=True) == EXT, "v2 install failed")
+                    permission(m, s, "grant")
+                exercise(m, s, actor, root / "out", package(root, args.source), args.idle, args.previous)
     emit("done", temporary_files_removed=True)
 
 
@@ -159,10 +192,10 @@ class Receiver:
 
         return until(poll, "receiver timeout " + name, 20)
 
-    def command(self, op="status"):
+    def command(self, op="status", **options):
         self.seq += 1
         path = self.root / "cmd.new"
-        path.write_text(json.dumps({"seq": self.seq, "op": op}))
+        path.write_text(json.dumps({"seq": self.seq, "op": op, **options}))
         path.replace(self.root / "cmd.json")
         status = self.read("reply.json")
         check(status["seq"] == self.seq, "unexpected command sequence")
@@ -170,9 +203,8 @@ class Receiver:
 
 
 @contextlib.contextmanager
-def receiver(root, binary, s):
+def receiver(root, binary):
     check(os.getenv("WD_ISOLATED") == "1" and os.getenv("WD_STORAGE_BIN"), "isolated Session test required")
-    (root / "input.json").write_text(json.dumps({"rules": [s.base + name for name in RULES]}))
     env = dict(os.environ, WDECK_FIREFOX_PROBE=str(root), TMPDIR=str(root), HOME=str(root),
                XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"),
                XDG_DATA_HOME=str(root / "data"), XDG_RUNTIME_DIR=str(root))
@@ -194,15 +226,51 @@ def receiver(root, binary, s):
                         os.killpg(proc.pid, signal.SIGKILL)
 
 
-def control(m, s, action):
-    before = len(events(s, None, action))
+def extension_page(m, name):
     m.chrome("""
       const p = WebExtensionPolicy.getByID(arguments[0]);
-      window.openTrustedLinkIn(p.getURL("control.html"), "current");
-    """, EXT)
-    until(lambda: loaded(m, "return !!document.getElementById(arguments[0])", action), "no test button")
+      window.openTrustedLinkIn(p.getURL(arguments[1]), "current");
+    """, EXT, name)
+
+
+def permission(m, s, action):
+    extension_page(m, "control.html")
+    until(lambda: loaded(m, "return !!document.getElementById(arguments[0])", action), "no permission button")
     m.click(action)
-    until(lambda: len(events(s, None, action)) > before, "test action not received")
+
+    def confirm():
+        if loaded(m, "return document.title === 'on'"):
+            return True
+        return m.chrome("""
+          const panel = window.PopupNotifications.panel;
+          if (panel.state !== "open") return false;
+          const prompt = [...panel.querySelectorAll("popupnotification")].find(
+            el => !el.hidden && el.id === "addon-webext-permissions-notification");
+          if (!prompt?.button || prompt.button.disabled) return false;
+          prompt.button.click();
+          return true;
+        """)
+
+    if action == "grant":
+        until(confirm, "no Firefox permission prompt")
+    expected = "on" if action == "grant" else "off"
+    until(lambda: loaded(m, "return document.title") == expected, "permission did not change")
+    page(m, s)
+
+
+def toggle_pause(m, s, paused):
+    extension_page(m, "panel.html")
+    until(lambda: loaded(m, """
+        const item = document.querySelector("#all input:not(:disabled)");
+        if (!item) return false;
+        item.id = "pause-test";
+        return item.checked !== arguments[0];
+    """, paused), "pause control not ready")
+    m.click("pause-test")
+    until(lambda: loaded(m, """
+        const item = document.getElementById("pause-test");
+        return item && !item.disabled && item.checked === arguments[0];
+    """, paused), "pause setting not confirmed")
     page(m, s)
 
 
@@ -228,144 +296,138 @@ def terminal(s, name):
     return events(s, name, "complete") or events(s, name, "error")
 
 
-def trigger(m, s, actor, name, outcome, before):
-    concurrent = outcome == "both"
-    if outcome == "tab":
+def install_observer(m, s, xpi):
+    previous = len(events(s, None, "boot"))
+    check(m.call("Addon:Install", path=str(xpi), temporary=True) == OBSERVER, "observer failed to load")
+    until(lambda: len(events(s, None, "boot")) > previous, "no observer event page")
+
+
+def install(m, actor, xpi):
+    check(m.call("Addon:Install", path=str(xpi), temporary=True) == EXT, "production add-on failed to load")
+    until(lambda: actor.command()["ready"], "production add-on did not connect")
+
+
+def suspend(m, actor):
+    # Exhaust the first two short reconnect delays. No privileged event-page
+    # termination or adjustment of the browser's idle threshold.
+    for _ in range(2):
+        actor.command("disconnect")
+        until(lambda: actor.command()["ready"], "no reconnect", 25)
+    actor.command("disconnect")
+    until(lambda: m.chrome("""
+      return WebExtensionPolicy.getByID(arguments[0]).extension.backgroundState === "stopped";
+    """, EXT), "event page did not suspend", 50)
+    emit("suspended")
+
+
+def trigger(m, s, actor, name, outcome):
+    if name == "pair":
+        m.click("pair1")
+        until(lambda: any(r["name"] == "pair" for r in s.records), "missing first transfer")
+        m.click("pair2")
+    elif outcome == "tab":
         original = m.call("WebDriver:GetWindowHandle")
         tab = m.call("WebDriver:NewWindow", type="tab")
         m.call("WebDriver:SwitchToWindow", handle=tab["handle"])
         page(m, s)
-    if name == "pair" or concurrent:
-        m.click(name + "1")
-        until(lambda: any(r["name"] == name for r in s.records), "missing first transfer")
-        m.click(name + "2")
+        actor.command("delay", ms=360)
+        m.click(name)
+        until(lambda: events(s, name, "headers"), "no headers for tab closure")
+        m.call("WebDriver:CloseWindow")
+        m.call("WebDriver:SwitchToWindow", handle=original)
     else:
         m.click(name)
-    if name in ("close", "disconnect") and outcome != "closed":
-        until(lambda: events(s, name, "held") and len(events(s, name, "before")) == 1 + concurrent,
-              "missing reservation or overlapping browser requests", 3)
-        active = actor.command()
-        check(1 <= active["held"] <= 1 + concurrent and active["tasks"] == before["tasks"]
-              and active["pending"] == before["pending"], "wrong held, task or pending count before cancellation")
-        if outcome == "tab":
-            m.call("WebDriver:CloseWindow")
-            m.call("WebDriver:SwitchToWindow", handle=original)
-        else:
-            actor.command(name)
-        s.gate.set()
 
 
-def check_result(s, actor, name, outcome, before, out, data):
-    engine = actor.paths["out"]
-    if name in ("lost", "delay", "legacy"):
-        result = until(lambda: events(s, name, "query"), "missing result query")[-1]
-        expected = {"lost": ["queued"], "delay": ["unknown", "rejected"], "legacy": ["pending"]}
-        check(result["status"] in expected[name], "unexpected query result")
-    if outcome in ("engine", "pending", "pause"):
-        if name != "lost":
-            result = until(lambda: events(s, name, "commit"), "missing commit")[-1]
-            check(result["status"] == ("pending" if outcome == "pending" else "queued"), "wrong commit status")
-        check(events(s, name, "cancel") and not events(s, name, "started")
-              and events(s, name, "error")[-1]["error"] == "NS_ERROR_ABORT", "missing expected browser cancellation")
-        if outcome == "engine":
-            until(lambda: matching(engine, data), "no verified engine file", 20)
-        if outcome == "pause":
-            until(lambda: any(r["owner"] == "engine" and r["name"] == name and r["sent"] > 1024
-                              for r in s.records), "worker never started")
-            actor.command("close")
-            until(lambda: actor.command()["paused"] > before["paused"], "close did not pause")
-    elif outcome == "tab":
-        error = until(lambda: events(s, name, "error"), "no error on tab close")[-1]
-        check(error["error"] == "NS_BINDING_ABORTED" and not events(s, name, "cancel"),
-              "tab close misclassified as extension cancellation")
-        until(lambda: not actor.command()["held"], "tab close left a reservation")
-    elif outcome == "both":
-        until(lambda: len(events(s, name, "complete")) == 2 and matching(out, data) == 2,
-              "concurrent authorized links did not fall back")
-        check(len({e["key"] for e in events(s, name, "before")}) == 2 and
-              not any(e["timeout"] for e in events(s, name, "pass")), "merged or expired concurrent links")
-    elif name == "pair":
+def check_browser(s, out, name, outcome):
+    if name == "pair":
         until(lambda: len(events(s, name, "complete")) == 2, "pair did not finish")
         check(s.overlap and len({e["key"] for e in events(s, name, "before")}) == 2,
               "same URL was not concurrent")
         for n in (1, 2):
             until(lambda: matching(out, body(name + str(n))), "missing distinct browser bytes")
-    elif name != "blob":
-        until(lambda: terminal(s, name), "missing terminal browser event")
-    if outcome in SAVED and name != "pair":
-        until(lambda: matching(out, data), "no browser file for " + name)
-    if outcome == "external":
-        check(not events(s, name, "before")[-1]["source"] and not events(s, name, "held"),
-              "unapproved source intercepted")
-    if name == "delay":
-        check(events(s, name, "pass")[-1]["timeout"], "slow reservation did not time out")
-    if outcome == "closed":
-        check(not events(s, name, "held"), "closed manager acquired a reservation")
+        return
+    if name == "blob":
+        return
+    until(lambda: terminal(s, name), "missing terminal browser event")
+    if outcome in ("engine", "pending", "pause", "tab"):
+        expected = "NS_BINDING_ABORTED" if outcome == "tab" else "NS_ERROR_ABORT"
+        check(not events(s, name, "started") and events(s, name, "error")
+              and events(s, name, "error")[-1]["error"] == expected, "unexpected browser cancellation")
+    else:
+        check(events(s, name, "complete"), "browser did not complete")
     if name == "redirect":
-        check(events(s, name, "redirect")[-1]["cdn"] and events(s, name, "follow") and
-              events(s, name, "before")[0]["source"] and
-              len({e["key"] for e in events(s, name, "headers")}) == 1, "redirect chain changed")
+        check(events(s, name, "redirect")[-1]["cdn"] and events(s, name, "follow")
+              and events(s, name, "before")[0]["source"]
+              and len({e["key"] for e in events(s, name, "headers")}) == 1, "redirect chain changed")
 
 
-def exercise(m, s, actor, out, xpi, idle):
+def exercise(m, s, actor, out, xpi, idle, previous):
     engine = actor.paths["out"]
 
-    def ready():
-        configs = events(s, None, "config")
-        return configs and configs[-1]["ready"]
-
-    def verify(name, outcome, action=None):
-        if outcome == "external":
-            m.call("WebDriver:Navigate", url=s.cdn)
-            until(lambda: loaded(m, "return document.title") == "Other origin", "no alternate origin")
-        else:
-            page(m, s)
-        if action:
-            actor.command(action)
+    def verify(name, outcome, op=None, **options):
+        page(m, s)
         reset(s, name)
-        if outcome == "closed":
-            until(lambda: not ready(), "receiver still accepting reservations")
-        elif outcome != "browser" or name in ("close", "delay", "disconnect"):
-            until(ready, "receiver not accepting reservations")
+        if op:
+            actor.command(op, **options)
         before = actor.command()
         browser_before = files(out)
-        browser_count = len(browser_before)
         record_start = len(s.records)
         data = body("cdn" if name == "redirect" else name)
         engine_before = matching(engine, data)
         delivered = outcome == "engine"
-        published = outcome in ("pending", "legacy")
-        saved = outcome in SAVED
-        concurrent = outcome == "both"
-        s.gate.clear()
+        saved = 2 if name == "pair" else int(outcome == "browser")
+        committed = outcome in ("pending", "engine", "pause")
         try:
-            trigger(m, s, actor, name, outcome, before)
-            check_result(s, actor, name, outcome, before, out, data)
-            # Also catch a late Firefox save after the expected terminal event.
-            time.sleep(.15)
+            trigger(m, s, actor, name, outcome)
+            check_browser(s, out, name, outcome)
+            if delivered:
+                until(lambda: matching(engine, data) > engine_before, "no verified engine file", 20)
+            if saved and name != "pair":
+                until(lambda: len(files(out)) > len(browser_before) and matching(out, data), "no browser file")
+            if outcome == "pause":
+                until(lambda: any(r["owner"] == "engine" and r["name"] == name and r["sent"] > 1024
+                                  for r in s.records), "worker never started")
+                actor.command("close")
+                until(lambda: actor.command()["paused"] > before["paused"], "close did not pause")
+            if op == "delay" or outcome == "tab":
+                until(lambda: actor.command()["abort"] > before["abort"], "reservation not withdrawn", 4)
+            if op == "drop":
+                until(lambda: actor.command()["query"] > before["query"], "commit reply not reconciled")
+            # Catch late Firefox saves and allow the actor to finish publishing.
+            time.sleep(.2)
             state = actor.command()
-            check(state["pending"] == before["pending"] + int(published), "wrong pending count")
+            if state["held"]:
+                until(lambda: not actor.command()["held"], "stale reservation")
+                state = actor.command()
+            wire = {k: state[k] - before[k] for k in ("reserved", "abort", "commit", "query")}
+            check(state["pending"] == before["pending"] + int(outcome == "pending"), "wrong pending count")
             check(state["tasks"] == before["tasks"] + int(delivered or outcome == "pause"), "wrong task count")
-            check(not state["held"], "stale held reservation")
+            check(wire["commit"] == int(committed), "wrong commit count")
+            if committed or op == "interrupt":
+                check(wire["reserved"] == 1, "missing successful reservation")
+            if op == "delay":
+                check(wire["abort"] == 1, "late reservation not aborted")
+            if op == "drop":
+                check(wire["query"] == 1, "unexpected query count")
             browser_after = files(out)
-            received = len(browser_after) - browser_count
-            check(received == (2 if name == "pair" or concurrent else int(saved)), "wrong Firefox file count")
+            received = len(browser_after) - len(browser_before)
+            check(received == saved, "wrong Firefox file count")
             if saved and name != "pair":
                 check(all((out / f).read_bytes() == data for f in browser_after.keys() - browser_before.keys()),
                       "wrong Firefox output bytes")
             rows = s.records[record_start:]
             browser_rows = [r for r in rows if r["owner"] == "browser"]
-            expected = 0 if name == "blob" else 2 if name in ("pair", "redirect") or concurrent else 1
+            expected = 0 if name == "blob" else 2 if name in ("pair", "redirect") else 1
             check(len(browser_rows) == expected, "unexpected browser traffic")
-            engine_rows = [r for r in rows if r["owner"] == "engine"]
-            check(bool(engine_rows) == (delivered or outcome == "pause"), "unexpected engine traffic")
-            if engine_rows:
-                check(engine_rows[0]["start"] + 2 >= events(s, name, "error")[-1]["at"],
+            workers = [r for r in rows if r["owner"] == "engine"]
+            check(len(workers) == int(delivered or outcome == "pause"), "unexpected engine traffic")
+            if workers:
+                check(workers[0]["start"] + 2 >= events(s, name, "error")[-1]["at"],
                       "engine started before browser cancellation")
+                check(not workers[0]["range"], "unexpected range probe for an unknown link")
             if delivered:
-                probe = int(name != "unknown")
-                check(len(engine_rows) == 1 + probe and sum(r["sent"] for r in engine_rows) == len(data) + probe,
-                      "unexpected re-fetch or incomplete engine transfer")
+                check(workers[0]["sent"] == len(data), "wrong engine transfer size")
             produced = matching(engine, data) - engine_before
             check(produced == int(delivered) and state["completed"] == before["completed"] + produced,
                   "wrong engine file or completed task count")
@@ -373,65 +435,45 @@ def exercise(m, s, actor, out, xpi, idle):
             sample = time.time_ns() // 1000000 - first[0]["at"] if first else None
             emit("verified", name=name, outcome=outcome, browser_files=received, checked_ms=sample,
                  engine_files=produced, tasks=state["tasks"], completed=state["completed"],
-                 pending=state["pending"], paused=state["paused"])
+                 pending=state["pending"], paused=state["paused"], wire=wire)
         finally:
-            s.gate.set()
             evidence(s, name)
-        if name in ("background", "ask", "slow") or outcome == "closed":
-            actor.command("foreground")
-        if name == "disconnect":
-            reload_extension(m, s, xpi)
-            until(ready, "no reconnect")
 
-    until(ready, "no native handshake")
-    verify("tiny", "external")
+    install(m, actor, xpi)
+    if previous:
+        permission(m, s, "audit")
+        emit("upgrade", same_profile=True, old_permission=False)
+    verify("tiny", "browser")
+    permission(m, s, "grant")
     for name in ("page", "preview", "login", "script"):
         verify(name, "document")
-    for name in ("post", "blob", "once", "redirect", "pair"):
+    for name in ("post", "blob", "once", "html.zip", "pair"):
         verify(name, "browser")
-    control(m, s, "pause")
+    toggle_pause(m, s, True)
     verify("tiny", "browser")
-    check(events(s, "tiny", "paused"), "pause did not guard an allowed rule")
-    control(m, s, "resume")
+    toggle_pause(m, s, False)
     if idle:
-        sleep_test(m, s, lambda: verify("tiny", "engine"))
-    else:
-        verify("tiny", "engine")
-    for name in ("direct.zip", "noext", "unknown", "lost"):
+        suspend(m, actor)
+    verify("tiny", "engine")
+    for name in ("direct.zip", "noext", "unknown", "safe", "redirect"):
         verify(name, "engine")
+    verify("lost", "engine", "drop")
     verify("background", "engine", "background")
+    actor.command("foreground")
     verify("delay", "browser", "delay")
     verify("close", "tab")
-    verify("close", "both")
-    verify("close", "closed")
-    verify("disconnect", "browser")
+    verify("close", "browser", "interrupt", kind="close")
+    verify("close", "browser")
+    actor.command("foreground")
+    verify("disconnect", "browser", "interrupt", kind="disconnect")
+    install(m, actor, xpi)
+    permission(m, s, "grant")
     verify("slow", "pause")
+    actor.command("foreground")
     verify("ask", "pending", "ask")
-    verify("legacy", "legacy", "legacy")
-
-
-def reload_extension(m, s, xpi):
-    before = len(events(s, None, "boot"))
-    check(m.call("Addon:Install", path=str(xpi), temporary=True) == EXT, "reload failed")
-    until(lambda: len(events(s, None, "boot")) > before, "no new extension page")
-
-
-def sleep_test(m, s, download):
-    control(m, s, "idle")
-    previous = len(events(s, None, "boot"))
-
-    def asleep():
-        return m.chrome("""
-            const p=WebExtensionPolicy.getByID(arguments[0]);
-            return p.extension.backgroundState === "stopped";
-        """, EXT)
-
-    until(asleep, "event page did not suspend", 50)
-    download()
-    until(lambda: len(events(s, None, "boot")) > previous, "event page did not wake up")
-    check(events(s, "tiny", "before")[-1]["boot"] == events(s, None, "boot")[-1]["boot"],
-          "old event page handled request")
-    emit("woke", browser_events=len(events(s, "tiny")), native_reconnected=True)
+    actor.command("foreground")
+    permission(m, s, "remove")
+    verify("tiny", "browser")
 
 
 if __name__ == "__main__":

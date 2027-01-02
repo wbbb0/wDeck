@@ -8,8 +8,8 @@ import threading
 import time
 from collections import Counter
 
-RULES = ("direct.zip", "tiny", "noext", "unknown", "delay", "close", "lost",
-         "background", "ask", "legacy", "slow", "disconnect")
+ATTACHMENTS = ("direct.zip", "tiny", "noext", "unknown", "delay", "close", "lost",
+               "background", "ask", "slow", "disconnect", "safe", "html.zip")
 BROWSER = ("once", "post", "blob", "pair", "redirect", "script")
 DOCUMENTS = ("page", "preview", "login")
 
@@ -69,10 +69,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         name = self.path[len(self.server.prefix):]
         if not name:
             return self.respond(self.server.html, "text/html; charset=utf-8")
-        if name == "gate":
-            self.server.gate.wait(2)
-            return self.respond(b"")
-        if name not in RULES + BROWSER + DOCUMENTS + ("cdn",):
+        if name == "once?token=discard":
+            name = "once"
+        elif name == "safe?download=1&lang=en":
+            name = "safe"
+        if name not in ATTACHMENTS + BROWSER + DOCUMENTS + ("cdn",):
             return self.respond(b"", status=404)
         self.download(name)
 
@@ -95,6 +96,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     data = b"<title>Fixture document</title>" + (
                         b"<form>Login</form>" if name == "login" else b"Hello")
                     record["sent"] = self.respond(data, "text/html")
+                return
+            if name == "html.zip":
+                record["sent"] = self.respond(body(name), "text/html", Content_Disposition="attachment")
                 return
             if name == "once" and number > 1:
                 return self.respond(b"", status=410)
@@ -154,18 +158,15 @@ def site(stack):
         stack.callback(thread.join, 2)
         stack.callback(s.shutdown)
     s.cdn = alternate.base
-    alternate.html = (f'<title>Other origin</title><a id="tiny" href="{s.base}tiny">tiny</a>').encode()
     s.second = threading.Event()
-    s.gate = threading.Event()
     s.overlap = False
+    paths = {"safe": "safe?download=1&lang=en", "once": "once?token=discard"}
     s.html = ("""<!doctype html><meta charset="utf-8"><title>Fixture links</title>
 <style>body{display:grid;grid-template-columns:repeat(4,1fr)}a,button{padding:12px}</style>"""
-              + "".join(f'<a id="{name}" href="{name}">{name}</a>'
-                        for name in RULES + BROWSER + DOCUMENTS if name not in ("blob", "post", "script", "pair"))
+              + "".join(f'<a id="{name}" href="{paths.get(name, name)}">{name}</a>'
+                        for name in ATTACHMENTS + BROWSER + DOCUMENTS if name not in ("blob", "post", "script", "pair"))
               + """<a id="pair1" href="pair" target="_blank">first</a>
 <a id="pair2" href="pair" target="_blank">second</a>
-<a id="close1" href="close" target="_blank">hold first</a>
-<a id="close2" href="close" target="_blank">hold second</a>
 <form method="post" action="post"><input name="action" value="save" type="hidden">
 <button id="post">POST</button></form><a id="blob" download="blob.bin">blob</a>
 <button id="script" onclick="fetch('script')">Fetch</button>

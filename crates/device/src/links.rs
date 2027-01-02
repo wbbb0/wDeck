@@ -37,6 +37,12 @@ pub struct Link {
     device: String,
 }
 
+impl Link {
+    pub fn label(&self) -> String {
+        format!("{} · {}", self.interface, self.address)
+    }
+}
+
 fn adapter() -> Command {
     let mut cmd = command::command("python3", &["-I", "-B", "-c", ADAPTER]);
     cmd.env_remove("WDECK_DEVICE_ALLY")

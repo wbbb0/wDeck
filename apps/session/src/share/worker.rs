@@ -61,10 +61,7 @@ enum Network {
 impl Network {
     fn description(&self) -> (String, String) {
         match self {
-            Self::Lan(l) => (
-                format!("lan-{}-{}", l.index, l.address),
-                format!("{} · {}", l.interface, l.address),
-            ),
+            Self::Lan(l) => (format!("lan-{}-{}", l.index, l.address), l.label()),
             Self::Ap(t) => (
                 format!("ap-{}", t.interface),
                 format!(
@@ -264,7 +261,9 @@ impl Session {
             }
             view.networks = options.iter().map(Network::description).collect();
             let choice = if initial {
-                options.iter().find(|n| matches!(n, Network::Lan(_)))
+                let mut lan = options.iter().filter(|n| matches!(n, Network::Lan(_)));
+                let first = lan.next();
+                first.filter(|_| self.selection.is_some() || lan.next().is_none())
             } else {
                 options
                     .iter()

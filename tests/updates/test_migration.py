@@ -1,5 +1,5 @@
 """Offline desktop migration with temporary signing keys and unmodified updater sources."""
-from contextlib import closing, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stdout
 import fcntl
 import io
 import json
@@ -13,7 +13,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve()
 TOOLS = HERE.parents[2] / "tools"
@@ -127,7 +127,7 @@ class Migration(unittest.TestCase):
         with self.assertRaises(SystemExit):
             PACK["build"](self.assets, self.public, TAG, self.assets / "fourth")
         self.assertEqual((self.kit / "public.pem").read_bytes(), self.public.read_bytes())
-        self.assertEqual(len(list(self.kit.iterdir())), 9)
+        self.assertEqual(len(list(self.kit.iterdir())), 11)
         # Exercise the real GIO launcher with a pinned sentinel in place of KDialog.
         marker = self.root / "started"
         sentinel = ("from pathlib import Path\nimport sys\n"
@@ -203,6 +203,88 @@ class Migration(unittest.TestCase):
         self.assertEqual(self.link.resolve().name, later)
         self.assertEqual(self.journal()["active"]["tag"], TAG)
         self.assertEqual(self.trust.read_bytes(), original)
+
+    @unittest.skipUnless(os.getuid(), "desktop kit requires an unprivileged uid")
+    def test_full_install_continues_only_the_unfinished_group(self):
+        system = self.entry["SYSTEM"]
+        module = system["Setup"].run.__globals__
+        api = self.entry["API"]
+        layout = api["INSTALL"]["release_layout"](self.root / "new")
+        targets = {c["id"]: c["digest"] for c in layout["components"]}
+        inventory = {"version": 1, "pending": None, "components": {
+            k: dict(status="absent", digest=None, version=None, protocol=None, rollback=False) for k in targets}}
+        applied = []
+        client = Mock()
+        client.inventory.side_effect = lambda: json.loads(json.dumps(inventory))
+
+        def reserve(group, action, files):
+            self.assertEqual(action, "install")
+            self.assertEqual(len(files), 3)
+            for fd, name in zip(files, ("release.json", "release.sig", TAG + ".tar.xz")):
+                data = (self.assets / name).read_bytes()
+                self.assertEqual(os.pread(fd, len(data), 0), data)
+            client.group = group
+            return b"A"*16, b"B"*32
+
+        def command(method, binding):
+            if method == "Cancel":
+                return 5
+            self.assertEqual(method, "Apply")
+            group = client.group
+            applied.append(group)
+            inventory["components"][group].update(status="enabled", digest=targets[group],
+                                                  version=targets[group], protocol=1, rollback=True)
+            return 3
+
+        client.reserve.side_effect = reserve
+        client.command.side_effect = command
+        with patch.dict(system, desktop=lambda: True, administrator=lambda *_: False), \
+                patch.dict(module, desktop=lambda: True, administrator=lambda *_: False,
+                           recovering=lambda: False, service=lambda _: nullcontext(client)), \
+                patch.dict(api, system_inventory=client.inventory):
+            menu, = self.ui(None)
+            self.assertEqual(menu[2], "full")
+            self.assertIn("install", menu)
+            calls = self.ui("full", str(self.assets), "apply", "yes", None)
+            self.assertIn("前端安装完成", calls[-1][1])
+            self.assertIn("已取消", calls[-1][1])
+            self.assertEqual(self.link.resolve().name, TAG)
+            self.assertEqual(len(applied), 1)
+            self.assertIn("已完成以下变更\n安装" + system["GROUP"][applied[0]], calls[-1][1])
+            completed = self.ui("components", "apply", str(self.assets), "yes")
+            self.assertIn("已处理所选变更", completed[-1][1])
+            self.assertEqual(sorted(applied), sorted(targets))
+            self.assertNotIn("apply", self.ui("components", None)[1])
+            self.assertEqual(client.reserve.call_count, 3)
+            with patch.dict(api, system_inventory=lambda: None):
+                self.assertIn("独立管理员套件", self.ui("components")[-1][1])
+
+    def test_only_fixed_independently_provisioned_admin_is_invoked(self):
+        system = self.entry["SYSTEM"]
+        module = system["Setup"].run.__globals__
+        identity = json.loads((self.kit / "identity.json").read_bytes())
+        self.assertEqual(identity["manifest"], API["digest"]((self.assets / "release.json").read_bytes()))
+        target = json.loads((self.kit / "target.json").read_bytes())
+        setup = system["Setup"](API, self.kit, API["Journal"](self.base), target,
+                                API["key_bytes"](self.public.read_bytes()), lambda *_: "yes", Mock())
+        script = self.kit / "wdeck-admin"
+        script.write_text("not trusted")
+        script.chmod(0o755)
+        with patch.dict(module, ADMIN=self.kit), patch.object(sp, "run") as run:
+            with self.assertRaises(system["Deferred"]):
+                setup.admin("setup")
+            run.assert_not_called()
+        with patch.dict(module, desktop=lambda: True, administrator=lambda *_: True,
+                        recovering=lambda: False, wait_idle=lambda: None), patch.object(sp, "run") as run:
+            for code, message in ((126, "取消"), (127, "未获得"), (1, "未核实")):
+                run.return_value.returncode = code
+                with self.assertRaisesRegex(system["Deferred"], message):
+                    setup.admin("setup")
+                self.assertEqual(run.call_args.args[0],
+                                 ["/usr/bin/pkexec", "--disable-internal-agent",
+                                  Path("/var/usrlocal/libexec/wdeck-admin/wdeck-admin"),
+                                  "setup", identity["manifest"]])
+                self.assertIs(run.call_args.kwargs["stdin"], sp.DEVNULL)
 
     def latest(self, old, assets, *, extra=False, install=False):
         """Feed the original Github class its actual API and asset responses offline."""
@@ -306,6 +388,18 @@ class Migration(unittest.TestCase):
         bundle.unlink()  # No second download for a withdrawn, intact copy.
         self.assertIn("已选择", self.ui("direct", str(self.assets))[-1][1])
         self.assertEqual(self.link.resolve().stat().st_ino, inode)
+        # A normal signed update keeps exactly the original release inputs.
+        system = self.entry["SYSTEM"]
+        module = system["Setup"].run.__globals__
+        api = self.entry["API"]
+        journal = api["Journal"](self.base)
+        kit = system["Setup"](api, self.kit, journal, json.loads((self.kit / "target.json").read_bytes()),
+                              api["key_bytes"](self.public.read_bytes()), Mock(), Mock())
+        with patch.dict(module, desktop=lambda: True):
+            self.assertTrue(kit.layouts()[0]["components"])
+            with kit.files(None) as inputs:
+                self.assertEqual(os.pread(inputs[2], len(saved), 0), saved)
+            kit.dialog.assert_not_called()
         current = selected / "platform/armada/wdeck-update.py"
         meta = self.db.stat()
         request = {"op": "activate", "library": [meta.st_dev, meta.st_ino]}

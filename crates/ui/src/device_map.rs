@@ -156,18 +156,13 @@ impl Context {
         };
         let mut rows = Vec::new();
         if let Some(field) = panel.page.field("layout.options") {
-            rows.push(hint(
-                Nav::Lt,
-                &field.label,
-                Emphasis::Normal,
-                field.disabled,
-            ));
+            rows.push(field_hint(Nav::Lt, field, Emphasis::Normal));
         }
         if let Some((field, tone)) = panel.footer(Nav::B) {
-            rows.push(hint(Nav::B, &field.label, tone, field.disabled));
+            rows.push(field_hint(Nav::B, field, tone));
         }
         if let Some((f, tone)) = panel.footer(Nav::Y) {
-            rows.push(hint(Nav::Y, &f.label, tone, f.disabled));
+            rows.push(field_hint(Nav::Y, f, tone));
         }
         rows
     }

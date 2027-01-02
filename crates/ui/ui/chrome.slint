@@ -139,22 +139,34 @@ component Action inherits Rectangle {
     private property <bool> held;
     private property <string> held-action;
     private property <string> held-label;
+    private property <string> held-kind;
     private property <int> held-context;
     private property <bool> current-press: held && included && !hint.disabled
-        && held-context==context && held-action==hint.action && held-label==hint.label;
+        && held-context==context && held-action==hint.action && held-label==hint.label && held-kind==hint.kind;
     private property <color> ink: hint.disabled ? Palette.low :
         hint.tone == HintTone.primary ? Palette.accent-ink :
         hint.tone == HintTone.warning ? Palette.warning :
         hint.tone == HintTone.danger ? Palette.danger : Palette.ink;
     visible:included;
-    width:included ? (root.keyed ? badge.width : 0px) + label.preferred-width + 22*Palette.u : 0px;
+    in property <length> limit;
+    private property <length> natural: label.x + label.preferred-width + mark.width + 9*Palette.u;
+    width:!included ? 0px : limit>0px ? min(limit,natural) : natural;
+    accessible-role:button;
+    accessible-label:hint.label + mark.description;
+    accessible-enabled:tap.enabled;
+    accessible-action-default=>{if tap.enabled {root.hit(root.hint.action, root.context);}}
     background: tap.pressed && current-press ? Palette.pick : tap.has-hover ? Palette.raised : transparent;
     border-radius:9*Palette.u;
     badge:=ButtonPrompt {
         x:6*Palette.u;y:(parent.height - self.height)/2;
         ink:root.ink;code:root.hint.key;visible:root.keyed;
     }
-    label:=Label {x:(root.keyed ? badge.width : 0px) + 13*Palette.u; width:self.preferred-width; text:root.hint.label;
+    mark:=ControlMark {
+        kind:root.hint.kind;ink:root.ink;
+        x:parent.width - self.width - 9*Palette.u;
+    }
+    label:=Label {x:(root.keyed ? badge.width : 0px) + 13*Palette.u;
+        width:max(0px,mark.x - self.x); text:root.hint.label;
         color:root.ink; font-size:13*Palette.u; font-weight:root.hint.tone==HintTone.normal ? 600 : 750;}
     tap:=TouchArea {
         enabled:root.included && !root.hint.disabled;
@@ -163,6 +175,7 @@ component Action inherits Rectangle {
                 root.held = true;
                 root.held-action = root.hint.action;
                 root.held-label = root.hint.label;
+                root.held-kind = root.hint.kind;
                 root.held-context = root.context;
             }
             if e.kind==PointerEventKind.cancel {root.held = false;}
@@ -222,7 +235,7 @@ export component Footer inherits Rectangle {
             hit(action,context)=>{if root.interactive {root.hit(action,context);}}
         }
         Action {
-            hint:{key:"",label:"更多",action:"",tone:HintTone.normal,disabled:false,priority:true};
+            hint:{key:"",kind:"",label:"更多",action:"",tone:HintTone.normal,disabled:false,priority:true};
             context:root.context;
             hit(action,context)=>{if root.interactive {more.show();}}
         }
@@ -239,10 +252,10 @@ export component Footer inherits Rectangle {
             items:=VerticalLayout {
                 x:6*Palette.u;y:6*Palette.u;width:parent.width - 12*Palette.u;
                 for hint in root.actions : Action {
-                    height:38*Palette.u;
+                    height:38*Palette.u;limit:root.available - 12*Palette.u;
                     hint:hint;show-key:root.show-keys;
                     context:root.context;
-                    hit(action,context)=>{root.hit(action,context);more.close();}
+                    hit(action,context)=>{if root.interactive {root.hit(action,context);} more.close();}
                 }
             }
         }

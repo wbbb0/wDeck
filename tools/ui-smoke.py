@@ -2310,6 +2310,18 @@ def exercise_navigation(app, out, tmp):
             time.sleep(.16)
             return ImageGrab.grab().convert("RGB")
 
+        def shortcut(style, kind, disabled=False):
+            nonlocal revision
+            revision += 1
+            title = "选择启动入口" if style == "List" else "更改安装目录与目标路径" * 6
+            action = dict(row, key="target", label=title, control=kind, disabled=disabled,
+                          footer=dict(nav="y", emphasis="Primary", show_hint=True))
+            send(link, {"Page": dict(page, id="navigation." + style, revision=revision, style=style,
+                                     fields=[dict(row, control="Action"), action])})
+            browse_applied(link)
+            time.sleep(.2)
+            return ImageGrab.grab().convert("RGB")
+
         for theme in ("dark", "light"):
             xd("mousemove", 1, 1)
             send(link, {"Theme": dict(light=theme == "light", reduced=True, accent=3)})
@@ -2342,7 +2354,26 @@ def exercise_navigation(app, out, tmp):
             project("Link", "更新中")
             send(link, {"Navigate": "a"})
             expect_page_field(link, revision, "entry")
-        print("Navigation glyphs, status changes, activation and disabled rows passed")
+            for style in ("List", "Dialog"):
+                xd("mousemove", 1, 1)
+                shortcut(style, "Action")
+                child = shortcut(style, "Link")
+                jump = shortcut(style, "Jump")
+                jump.save(out / f"navigation-{style}-{theme}.png")
+                # A dialog owns its buttons. A second glyph in the footer would enlarge the diff.
+                region = (0, round(height * .2), width, height)
+                box = ImageChops.difference(child, jump).crop(region).getbbox()
+                assert box and 4*u <= box[2]-box[0] <= 19*u and 4*u <= box[3]-box[1] <= 19*u, (style, box)
+                x, y = (box[0] + box[2]) // 2, region[1] + (box[1] + box[3]) // 2
+                xd("mousemove", "--window", win, x, y, "click", 1)
+                expect_page_field(link, revision, "target")
+                send(link, {"Navigate": "y"})
+                expect_page_field(link, revision, "target")
+                shortcut(style, "Jump", disabled=True)
+                xd("mousemove", "--window", win, x, y, "click", 1)
+                send(link, {"Navigate": "y"})
+                browse_applied(link)
+        print("Navigation glyphs, shortcuts, dialog actions, activation and disabled rows passed")
 
     with client(app, {"app": "downloads"}, tmp) as (link, win):
         def button(key, nav, control):
@@ -2750,8 +2781,8 @@ def exercise_footer_hints(app, tmp):
     with client(app, "shell", tmp) as (link, win):
         link.settimeout(3)
         page = quick_page(1, 60, 40, 0, "rail.quick", "wifi")["Page"]
-        wifi = page["fields"][2]
-        action = dict(wifi, key="old", label="查看", control="Action",
+        wifi = dict(page["fields"][2], control="Read")
+        action = dict(wifi, key="old", label="查看", control="Link",
                       footer=dict(nav="x", emphasis="Normal"))
 
         def show(revision, *actions):
@@ -2771,7 +2802,7 @@ def exercise_footer_hints(app, tmp):
         xd("click", 1)
         expect_page_field(link, 2, "new")
         # Force More even when the sidebar sits on a wide display.
-        other = dict(action, key="other", label="查看此项目的更多详细信息和所有可用操作及历史记录",
+        other = dict(action, key="other", control="Jump", label="查看此项目的更多详细信息和所有可用操作及历史记录",
                      footer=dict(nav="y", emphasis="Normal"))
         show(3, action, other)
         time.sleep(.1)
@@ -5282,7 +5313,7 @@ def exercise_layout_library(app, out, tmp):
                                         presets=previews))
 
         def editor(fn=False):
-            fields = [dict(row, key="layout.options", label="布局选项"), layer,
+            fields = [dict(row, key="layout.options", label="布局选项", control="Link"), layer,
                       dict(row, key="layout.save", label="保存", footer=dict(nav="y", emphasis="Primary"))]
             fields.extend(dict(row, key=k, value=function.get(k, v) if fn else v, control="Link")
                           for k, v in values.items())
@@ -5336,6 +5367,8 @@ def exercise_layout_library(app, out, tmp):
                 time.sleep(.10)
                 ImageGrab.grab().convert("RGB").save(out / f"presets-{device}-{theme}-opening.png")
                 snap("editor")
+                nav("lt")
+                expect_page_field(link, revision, "layout.options")
                 nav("rb")
                 expect_page_field(link, revision, "layout.layer")
                 editor(fn=True)
@@ -5383,7 +5416,7 @@ def exercise_device_map(app, out, tmp, role):
         page = quick_page(40, 60, 40, 0, "layout.editor", "")["Page"]
         row = dict(page["fields"][2], icon="", value="", control="Action")
         page.update(style="List", title="VN 阅读", fields=[
-            dict(row, key="layout.options", label="布局选项"), dict(row, key="layout.layer"),
+            dict(row, key="layout.options", label="布局选项", control="Link"), dict(row, key="layout.layer"),
             dict(row, key="layout.save", label="保存", footer=dict(nav="y", emphasis="Primary")),
         ])
         items = []
@@ -6193,7 +6226,21 @@ def exercise_control_center(app, out, tmp):
         send(link, {"Page": dict(page, revision=20, fields=fields[:7] + fields[-2:])})
         nav("a", "right")
         assert read(link)["command"] == {"Field": {"revision": 20, "key": "brightness", "value": "46"}}
-        print("Control Center expansion, touch ownership, controls and layout choices passed")
+        # Status-only devices still open details. The body and Y cannot change the radio.
+        readonly = dict(fields[0], control="Read", value="仅查看")
+        send(link, {"Page": dict(page, revision=21, cursor="quick.wifi", cursor_request=21,
+                                 fields=[readonly, *fields[1:]])})
+        idle(41)
+        time.sleep(.28)
+        xd("mousemove", 916, 106, "click", 1)
+        nav("y")
+        idle(42)
+        nav("a")
+        info = {"Details": {"revision": 21, "key": "quick.wifi"}}
+        assert read(link)["command"] == info
+        xd("mousemove", 1034, 106, "click", 1)
+        assert read(link)["command"] == info
+        print("Control Center expansion, read-only details, touch ownership and layout choices passed")
 
 
 if __name__=="__main__":

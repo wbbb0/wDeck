@@ -507,7 +507,7 @@ impl Panel {
         let mut items = vec![];
         for nav in [Nav::B, Nav::Y] {
             if let Some((f, tone)) = self.footer(nav) {
-                items.push(crate::hint(nav, &f.label, tone, f.disabled));
+                items.push(crate::field_hint(nav, f, tone));
             } else if nav == Nav::B {
                 items.push(crate::hint(nav, "取消", Emphasis::Normal, false));
             }
@@ -1546,6 +1546,28 @@ mod tests {
         assert_eq!(measured.kind.as_str(), "progress");
         assert_eq!(measured.fraction, 0.75);
     }
+    #[test]
+    fn shortcuts_and_dialog_buttons_follow_the_declared_destination() {
+        let field = Field::new("add", "添加");
+        for (field, kind) in [
+            (field.clone().action(), ""),
+            (field.clone().child(), "link"),
+            (field.jump().off(true), "jump"),
+        ] {
+            let shortcut = crate::field_hint(Nav::Lt, &field, Emphasis::Normal);
+            assert_eq!(shortcut.kind, kind);
+            assert_eq!(shortcut.disabled, field.disabled);
+            let page = Page::new("dialog", "选择")
+                .style(Style::Dialog)
+                .fields([field.footer(Nav::Y, Emphasis::Primary)]);
+            let buttons = Panel::new(page).buttons();
+            assert_eq!(buttons.len(), 2);
+            assert!(buttons[0].kind.is_empty());
+            assert_eq!(buttons[1].kind, kind);
+            assert_eq!(buttons[1].disabled, shortcut.disabled);
+        }
+    }
+
     fn side(key: &str, nav: Nav, tone: Emphasis) -> Field {
         Field::new(key, key).action().footer(nav, tone)
     }

@@ -159,6 +159,7 @@ fn render_hints(w: &Deck, items: Vec<Hint>) {
 fn hint(nav: Nav, label: &str, tone: Emphasis, disabled: bool) -> Hint {
     Hint {
         key: nav.name().into(),
+        kind: SharedString::default(),
         label: label.into(),
         action: format!("{nav:?}").into(),
         disabled,
@@ -169,6 +170,13 @@ fn hint(nav: Nav, label: &str, tone: Emphasis, disabled: bool) -> Hint {
             Emphasis::Warning => HintTone::Warning,
             Emphasis::Danger => HintTone::Danger,
         },
+    }
+}
+
+fn field_hint(nav: Nav, field: &Field, tone: Emphasis) -> Hint {
+    Hint {
+        kind: panel::destination_kind(field.control.navigation()).into(),
+        ..hint(nav, &field.label, tone, field.disabled)
     }
 }
 
@@ -2337,7 +2345,7 @@ impl Runtime {
                     ));
                 }
                 if let Some((field, emphasis)) = p.footer(Nav::Y) {
-                    rows.push(hint(Nav::Y, &field.label, emphasis, field.disabled));
+                    rows.push(field_hint(Nav::Y, field, emphasis));
                 }
             }
             if holding || order.can_grab(&p.page, p.index) {
@@ -2501,13 +2509,10 @@ impl Runtime {
                         continue;
                     }
                     let item = if let Some((field, emphasis)) = p.footer(nav) {
-                        let mut item = OperationHint::new(nav, &field.label).visible(
-                            field.footer.is_some_and(|action| action.show_hint)
-                                || (nav == Nav::X && reset.is_some()),
-                        );
-                        item.emphasis = emphasis;
-                        item.disabled = field.disabled;
-                        item.render()
+                        let visible = field.footer.is_some_and(|action| action.show_hint)
+                            || (nav == Nav::X && reset.is_some());
+                        (visible && !field.label.is_empty())
+                            .then(|| field_hint(nav, field, emphasis))
                     } else if nav == Nav::B && (dialog || c.role == Role::Import) {
                         Some(hint(
                             nav,

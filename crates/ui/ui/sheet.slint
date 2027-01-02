@@ -396,15 +396,21 @@ component DialogButton inherits Rectangle {
         button.tone==HintTone.primary ? Palette.on-accent : Palette.on-alert;
     background:filled ? tint : click.has-hover ? Palette.pick : Palette.raised;
     opacity:click.pressed ? 0.72 : 1;
-    HorizontalLayout {
-        alignment:center;spacing:8*Palette.u;
-        ButtonPrompt {y:(parent.height - self.height)/2;ink:root.ink;code:root.button.key;}
-        Label {text:button.label; color:root.ink; font-weight:700; font-size:14*Palette.u;}
+    accessible-role:AccessibleRole.button;
+    accessible-label:button.label + mark.description;
+    accessible-enabled:click.enabled;
+    accessible-action-default=>{if click.enabled {root.invoke(root.button.action);}}
+    Rectangle {
+        width:min(max(0px,parent.width - 16*Palette.u),label.x + label.preferred-width + mark.width);
+        badge:=ButtonPrompt {x:0px;y:(parent.height - self.height)/2;ink:root.ink;code:root.button.key;}
+        label:=Label {x:badge.width + 8*Palette.u;width:max(0px, mark.x - self.x);
+            text:root.button.label; color:root.ink; font-weight:700; font-size:14*Palette.u;}
+        mark:=ControlMark {x:parent.width - self.width;kind:root.button.kind;ink:root.ink;}
     }
     in property <bool> interactive;
     in property <int> input-context;
     click:=TouchArea {
-        enabled:root.interactive;
+        enabled:root.interactive && !root.button.disabled;
         property <int> pressed-context;
         pointer-event(e)=>{if e.kind==PointerEventKind.down {self.pressed-context=root.input-context;}}
         clicked=>{if self.pressed-context==root.input-context && !root.button.disabled {root.invoke(root.button.action);}}

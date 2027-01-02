@@ -11,7 +11,7 @@ fn publish(dir: &Path, name: &str, data: Value) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires the isolated Firefox response-header experiment"]
+#[ignore = "requires the isolated Firefox response-header checks"]
 fn firefox_headers_owner() -> Result<()> {
     let dir = std::env::var("WDECK_FIREFOX_PROBE")?;
     let dir = Path::new(&dir);
@@ -24,16 +24,7 @@ fn firefox_headers_owner() -> Result<()> {
                 .all(|s| s.trim().starts_with("lo:"))
     );
     connection_actor(|core| {
-        let input: Value = serde_json::from_slice(&fs::read(dir.join("input.json"))?)?;
-        let mut rules = Vec::new();
-        for name in input["rules"].as_array().context("rules")? {
-            let url = url::Url::parse(name.as_str().context("url")?)?;
-            ensure!(
-                url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && rules.len() < 12
-            );
-            rules.push(json!({"id":Uuid::new_v4(),"url":url.as_str(),"origin":url.origin().ascii_serialization(),"enabled":true}));
-        }
-        setup(core, &json!({"enabled":true,"mode":2,"rules":rules}))?;
+        setup(core, &json!({}))?;
         let home = &core.paths.home;
         ensure!(home.starts_with(dir) && home.join("wdeck-downloads.sock").exists());
         publish(
@@ -43,9 +34,24 @@ fn firefox_headers_owner() -> Result<()> {
         )?;
         let cmd = dir.join("cmd.json");
         let deadline = Instant::now() + Duration::from_secs(600);
-        let (mut legacy, mut delay, mut last) = (false, false, 0);
+        let (mut abort, mut commit, mut query) = (0u64, 0u64, 0u64);
+        let (mut delay, mut last) = (0, 0);
         while Instant::now() < deadline {
-            core.probe_pump(&mut legacy, &mut delay)?;
+            if let Ok(event) = core.browser_downloads.inbox.connections.try_recv() {
+                use crate::downloads::firefox::ProbeEvent;
+                if let ProbeEvent::Message { message, .. } = &event {
+                    match message["type"].as_str() {
+                        Some("reserve") => {
+                            thread::sleep(Duration::from_millis(std::mem::take(&mut delay)))
+                        }
+                        Some("abort") => abort += 1,
+                        Some("commit") => commit += 1,
+                        Some("query") => query += 1,
+                        _ => (),
+                    }
+                }
+                core.firefox_event(Ok(event))?;
+            }
             core.poll_firefox()?;
             pump_download(core)?;
             if cmd.exists() {
@@ -56,8 +62,13 @@ fn firefox_headers_owner() -> Result<()> {
                 last = seq;
                 let op = msg["op"].as_str().context("op")?;
                 match op {
-                    "legacy" => legacy = true,
-                    "delay" => delay = true,
+                    "interrupt" => core.probe_interrupt(match msg["kind"].as_str() {
+                        Some("close") => false,
+                        Some("disconnect") => true,
+                        _ => anyhow::bail!("invalid interruption"),
+                    }),
+                    "drop" => core.probe_drop_reply(),
+                    "delay" => delay = msg["ms"].as_u64().unwrap_or(900).min(3000),
                     "disconnect" => core.probe_disconnect(),
                     "ask" => core.browser_action(DOWNLOADS, Action::AskLocation(true))?,
                     "background" => {
@@ -90,7 +101,7 @@ fn firefox_headers_owner() -> Result<()> {
                 publish(
                     dir,
                     "reply.json",
-                    json!({"seq":seq,"held":held,"ready":ready,"pending":pending,
+                    json!({"seq":seq,"reserved":core.probe_reserved_count(),"abort":abort,"commit":commit,"query":query,"held":held,"ready":ready,"pending":pending,
                   "tasks":tasks.len(),"completed":tasks.iter().filter(|t|t.done()).count(),
                   "paused":tasks.iter().filter(|t|!t.done()&&!t.live()).count()}),
                 )?;

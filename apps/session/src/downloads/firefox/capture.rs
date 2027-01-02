@@ -1,31 +1,65 @@
-//! The extension owns an explicit, dedicated browser command. No request is
-//! cancelled on the web page. Only its second, generation-bound message can
-//! convert a durable inert intent into a runnable queue row.
+//! A reservation is volatile. Only the extension's confirmation after blocking
+//! the original request can create a recoverable or runnable download.
 use super::{model::Intent, now_ns, session::Service, Link};
 use crate::{db, pages, Core};
 use anyhow::{ensure, Context, Result};
 use crossbeam_channel::Receiver;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use wdeck_storage::downloads::Destination;
 
-#[cfg(test)]
-mod experiment;
+mod input;
+
+const LIMIT: usize = 16;
+
+// Keep the legacy handoff table layout and clear details even if a previous
+// version recovers or discards a confirmed download during rollback.
+pub(crate) fn install(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS firefox_handoff_details(
+        id TEXT PRIMARY KEY NOT NULL, origin TEXT NOT NULL, name TEXT NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS firefox_handoff_resolved AFTER UPDATE OF result ON firefox_handoffs
+    WHEN NEW.result!='pending' BEGIN DELETE FROM firefox_handoff_details WHERE id=OLD.id; END;
+    CREATE TRIGGER IF NOT EXISTS firefox_handoff_deleted AFTER DELETE ON firefox_handoffs
+    BEGIN DELETE FROM firefox_handoff_details WHERE id=OLD.id; END;",
+    )?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Offer {
+    lease: Uuid,
+    expires: i64,
+    origin: String,
+    original: String,
+    url: String,
+    name: String,
+}
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum Command {
+    Reserve(Offer),
+    Commit { lease: Uuid, expires: i64 },
+    Abort { lease: Uuid, expires: i64 },
+    Query {},
+}
 
 struct Ticket {
     port: Uuid,
     profile: Uuid,
-    id: Uuid,
+    intent: Intent,
     url: String,
-    origin: String,
     until: u64,
     owner: String,
     entry: Option<u64>,
     directory: Option<Destination>,
 }
 struct Check {
-    ticket: Ticket,
+    ticket: Option<Ticket>,
     rx: Receiver<Option<Destination>>,
 }
 struct Permit {
@@ -36,28 +70,25 @@ struct Permit {
 pub(super) struct Capture {
     pub intents: Vec<Intent>,
     #[cfg(test)]
-    experiment: bool,
+    interrupt: Option<bool>,
+    #[cfg(test)]
+    drop_reply: bool,
+    #[cfg(test)]
+    reserved_count: u64,
     check: Option<Check>,
     permit: Option<Permit>,
-}
-fn label(id: Uuid, url: &str) -> Result<Intent> {
-    let l = Link::parse(url)?;
-    Ok(Intent {
-        id,
-        name: l.name,
-        origin: l.site,
-    })
 }
 fn status(db: &Connection, id: Uuid, profile: Uuid) -> Result<Option<String>> {
     Ok(db
         .query_row(
-            "SELECT result FROM firefox_handoffs WHERE id=?1 AND profile=?2",
+            "SELECT CASE WHEN profile=?2 THEN result ELSE 'unknown' END
+             FROM firefox_handoffs WHERE id=?1",
             params![id.to_string(), profile.to_string()],
             |r| r.get(0),
         )
         .optional()?)
 }
-fn reserve(db: &Connection, t: &Ticket) -> Result<()> {
+fn confirm(db: &Connection, t: &Ticket) -> Result<()> {
     let tx = db::try_write(db)?;
     tx.execute(
         "DELETE FROM firefox_handoffs WHERE result!='pending' AND rowid NOT IN
@@ -69,49 +100,59 @@ fn reserve(db: &Connection, t: &Ticket) -> Result<()> {
             "SELECT count(*) FROM firefox_handoffs WHERE result='pending'",
             [],
             |r| r.get::<_, i64>(0)
-        )? < 16
+        )? < LIMIT as i64
     );
-    tx.execute(
-        "INSERT INTO firefox_handoffs(id,profile,url,result) VALUES(?1,?2,?3,'pending')",
-        params![t.id.to_string(), t.profile.to_string(), t.url],
-    )?;
+    let id = t.intent.id.to_string();
+    ensure!(
+        tx.execute(
+            "INSERT INTO firefox_handoffs(id,profile,url,result) VALUES(?1,?2,?3,'pending')",
+            params![id, t.profile.to_string(), t.url],
+        )? == 1
+    );
+    ensure!(
+        tx.execute(
+            "INSERT INTO firefox_handoff_details(id,origin,name) VALUES(?1,?2,?3)",
+            params![id, t.intent.origin, t.intent.name],
+        )? == 1
+    );
     tx.commit()?;
     Ok(())
 }
 impl Capture {
     pub fn load(db: &Connection) -> Result<Self> {
         let mut out = Self::default();
-        let mut q=db.prepare("SELECT id,url FROM firefox_handoffs WHERE result='pending' ORDER BY rowid DESC LIMIT 16")?;
-        let mut r = q.query([])?;
+        let mut q = db.prepare(
+            "SELECT h.id,h.url,d.origin,d.name FROM firefox_handoffs h
+             LEFT JOIN firefox_handoff_details d ON d.id=h.id
+             WHERE h.result='pending' ORDER BY h.rowid DESC LIMIT ?1",
+        )?;
+        let mut r = q.query([LIMIT as i64])?;
         while let Some(row) = r.next()? {
-            out.intents.push(label(
-                row.get::<_, String>(0)?.parse()?,
-                &row.get::<_, String>(1)?,
-            )?);
+            let id = row.get::<_, String>(0)?.parse()?;
+            let link = Link::parse(&row.get::<_, String>(1)?)?;
+            let origin = row.get::<_, Option<String>>(2)?.unwrap_or(link.site);
+            let name = row.get::<_, Option<String>>(3)?.unwrap_or(link.name);
+            out.intents.push(Intent { id, origin, name });
         }
         Ok(out)
     }
-    pub fn invalidate(&mut self) {
-        self.permit = None;
+    fn revoke(&mut self, matches: impl Fn(&Ticket) -> bool) {
         if let Some(c) = &mut self.check {
-            c.ticket.until = 0;
+            // Keep the receiver until the worker exits to bound concurrent checks.
+            c.ticket.take_if(|t| matches(t));
         }
+        self.permit.take_if(|p| matches(&p.ticket));
+    }
+    pub fn invalidate(&mut self) {
+        self.revoke(|_| true);
     }
     pub fn disconnected(&mut self, port: Uuid) {
-        if self.permit.as_ref().is_some_and(|p| p.ticket.port == port) {
-            self.permit = None;
-        }
-        if let Some(c) = self.check.as_mut().filter(|c| c.ticket.port == port) {
-            c.ticket.until = 0;
-        }
+        self.revoke(|t| t.port == port);
     }
     fn expire(&mut self) {
-        if self
-            .permit
-            .as_ref()
-            .is_some_and(|p| p.ticket.until <= now_ns())
-        {
-            self.permit = None;
+        if self.check.is_some() || self.permit.is_some() {
+            let now = now_ns();
+            self.revoke(|t| t.until <= now);
         }
     }
 }
@@ -135,106 +176,145 @@ impl Core {
         let s = &self.browser_downloads.service;
         now_ns() < t.until
             && s.enabled()
+            && s.ready
             && self.capture_ready()
             && s.peers
                 .get(&t.port)
-                .is_some_and(|c| c.profile == t.profile && c.capture && c.peer.is_open())
-            && s.settings.allows(&t.url, &t.origin)
+                .is_some_and(|c| c.profile == t.profile && c.peer.is_open())
             && self.downloads.config.directory == t.directory
             && self.pages.management_task(pages::DOWNLOADS) == Some(t.owner.as_str())
             && self.pages.tool_entry(pages::DOWNLOADS) == t.entry
     }
-    pub(super) fn capture_message(&mut self, port: Uuid, kind: &str, m: Value) -> Result<()> {
-        let id: Uuid = serde_json::from_value(m["request"].clone())?;
+
+    pub(super) fn capture_message(&mut self, port: Uuid, mut m: Value) -> Result<()> {
+        let fields = m.as_object_mut().context("command")?;
+        let id: Uuid = serde_json::from_value(fields.remove("request").context("request")?)?;
         ensure!(id.get_version_num() == 4);
-        let service = &self.browser_downloads.service;
-        let c = service.peers.get(&port).context("port")?;
-        ensure!(c.capture);
-        let profile = c.profile;
-        let valid = m["lease"] == service.lease.to_string()
-            && service.entry == self.pages.tool_entry(pages::DOWNLOADS)
-            && m["expires"]
-                .as_i64()
-                .is_some_and(|e| (1..=4000).contains(&e.saturating_sub(db::now())));
-        #[cfg(test)]
-        if valid && kind == "commit" && service.capture.experiment {
-            self.probe_confirm(port, id, profile)?;
-        }
-        let previous = status(&self.db, id, profile)?;
-        if kind == "reserve" {
-            if !valid
-                || previous.is_some()
-                || self.begin_reservation(port, id, profile, &m).is_err()
-            {
-                self.browser_downloads.service.reserved(port, id, false);
+        fields.remove("generation");
+        let command: Command = serde_json::from_value(m)?;
+        let s = &self.browser_downloads.service;
+        let profile = s.peers.get(&port).context("port")?.profile;
+        let valid = |lease: Uuid, expires: i64| {
+            lease == s.lease
+                && s.entry == self.pages.tool_entry(pages::DOWNLOADS)
+                && (1..=4000).contains(&expires.saturating_sub(db::now()))
+        };
+        let mut outcome = status(&self.db, id, profile)?;
+        match command {
+            Command::Reserve(offer) => {
+                let ok = outcome.is_none()
+                    && valid(offer.lease, offer.expires)
+                    && self.begin_reservation(port, profile, id, offer).is_ok();
+                if !ok {
+                    self.browser_downloads.service.reserved(port, id, false);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        if valid && kind == "commit" && previous.as_deref() == Some("pending") {
-            let permit = self
-                .browser_downloads
-                .service
-                .capture
-                .permit
-                .take_if(|p| p.ticket.id == id && p.ticket.port == port);
-            if let Some(p) = permit {
-                if self.live_ticket(&p.ticket)
-                    && !self.browser_downloads.service.settings.ask_location
-                    && self.downloads.duplicate(&p.ticket.url, &p.dest)?.is_none()
-                    && self.admit_task()
-                    && self
-                        .downloads
-                        .add_owned(&self.db, &p.ticket.url, "", p.dest, true, Some(id))
-                        .is_ok()
-                {
+            Command::Abort { lease, expires } => {
+                if valid(lease, expires) {
                     self.browser_downloads
                         .service
                         .capture
-                        .intents
-                        .retain(|i| i.id != id);
-                    self.downloads.schedule(&self.db);
+                        .revoke(|t| t.port == port && t.intent.id == id);
+                }
+                return Ok(());
+            }
+            Command::Commit { lease, expires } if outcome.is_none() && valid(lease, expires) => {
+                let permit = self
+                    .browser_downloads
+                    .service
+                    .capture
+                    .permit
+                    .take_if(|p| p.ticket.intent.id == id && p.ticket.port == port);
+                if let Some(p) = permit.filter(|p| self.live_ticket(&p.ticket)) {
+                    self.commit_capture(p)?;
+                    #[cfg(test)]
+                    if std::mem::take(&mut self.browser_downloads.service.capture.drop_reply) {
+                        self.browser_downloads.service.peers[&port].peer.close();
+                        return Ok(());
+                    }
+                    outcome = status(&self.db, id, profile)?;
                 }
             }
-            self.browser_downloads.service.dirty = true;
+            _ => (),
         }
-        let outcome = status(&self.db, id, profile)?.unwrap_or_else(|| "unknown".into());
+        let result = outcome.as_deref().unwrap_or("unknown");
         self.browser_downloads.service.reply(
             port,
             json!({"type":"committed","request":id,"generation":port,
-    "ok":matches!(outcome.as_str(),"queued"|"pending"),"status":outcome}),
+            "ok":matches!(result,"queued"|"pending"),"status":result}),
         );
         Ok(())
     }
-    fn begin_reservation(&mut self, port: Uuid, id: Uuid, profile: Uuid, m: &Value) -> Result<()> {
-        let url = m["url"].as_str().context("url")?.to_owned();
-        ensure!(super::model::rule_url(&url)? == url);
-        let directory = self.downloads.config.directory.clone();
+    fn commit_capture(&mut self, p: Permit) -> Result<()> {
+        let t = p.ticket;
+        confirm(&self.db, &t)?;
+        let id = t.intent.id;
+        let s = &mut self.browser_downloads.service;
+        s.dirty = true;
+        // Until add_owned atomically consumes the receipt, even a failed
+        // enqueue or process exit leaves a recoverable, confirmed intent.
+        s.capture.intents.insert(0, t.intent);
+        if !s.ask_location
+            && self.downloads.duplicate(&t.url, &p.dest)?.is_none()
+            && self.admit_task()
+        {
+            let name = &self.browser_downloads.service.capture.intents[0].name;
+            if self
+                .downloads
+                .add_owned(&self.db, &t.url, name, p.dest, false, Some(id))
+                .is_ok()
+            {
+                self.finish_intent(id);
+                self.downloads.schedule(&self.db);
+            }
+        }
+        Ok(())
+    }
+    fn begin_reservation(
+        &mut self,
+        port: Uuid,
+        profile: Uuid,
+        id: Uuid,
+        offer: Offer,
+    ) -> Result<()> {
+        let Offer {
+            origin,
+            original,
+            url,
+            name,
+            expires,
+            ..
+        } = offer;
+        input::origin(&origin)?;
+        input::address(&original)?;
+        input::address(&url)?;
+        let intent = Intent {
+            id,
+            name: input::filename(&name, &url)?,
+            origin,
+        };
+        let remaining = expires.saturating_sub(db::now()).clamp(0, 3500) as u64;
         let ticket = Ticket {
             port,
             profile,
-            id,
             url,
-            origin: m["origin"].as_str().context("origin")?.to_owned(),
+            intent,
+            until: now_ns().saturating_add(remaining * 1_000_000),
+            directory: self.downloads.config.directory.clone(),
             owner: self
                 .pages
                 .management_task(pages::DOWNLOADS)
                 .context("owner")?
                 .into(),
             entry: self.pages.tool_entry(pages::DOWNLOADS),
-            directory: directory.clone(),
-            until: now_ns().saturating_add(
-                (m["expires"]
-                    .as_i64()
-                    .context("expires")?
-                    .saturating_sub(db::now())
-                    .clamp(0, 3000) as u64)
-                    * 1_000_000,
-            ),
         };
+
         ensure!(self.live_ticket(&ticket));
         let cap = &mut self.browser_downloads.service.capture;
         cap.expire();
-        ensure!(cap.check.is_none() && cap.permit.is_none() && cap.intents.len() < 16);
+        ensure!(cap.check.is_none() && cap.permit.is_none() && cap.intents.len() < LIMIT);
+        let directory = ticket.directory.clone();
         let (tx, rx) = crossbeam_channel::bounded(1);
         std::thread::Builder::new()
             .name("capture-check".into())
@@ -249,14 +329,15 @@ impl Core {
                 })();
                 let _ = tx.send(result);
             })?;
-        cap.check = Some(Check { ticket, rx });
+        cap.check = Some(Check {
+            ticket: Some(ticket),
+            rx,
+        });
         Ok(())
     }
     pub(super) fn poll_captures(&mut self) -> Result<()> {
         let cap = &mut self.browser_downloads.service.capture;
-        if cap.permit.is_some() {
-            cap.expire();
-        }
+        cap.expire();
         let Some(check) = &cap.check else {
             return Ok(());
         };
@@ -265,22 +346,32 @@ impl Core {
             Err(crossbeam_channel::TryRecvError::Empty) => return Ok(()),
             Err(_) => None,
         };
-        let t = cap.check.take().unwrap().ticket;
-        let (p, id) = (t.port, t.id);
+        let Some(t) = cap.check.take().unwrap().ticket else {
+            return Ok(());
+        };
+        let (p, id) = (t.port, t.intent.id);
         if let Some(dest) = result.filter(|_| self.live_ticket(&t)) {
-            #[cfg(test)]
-            if self.browser_downloads.service.capture.experiment
-                && self.downloads.duplicate(&t.url, &dest)?.is_none()
+            // Decline before the browser cancels if storage is already busy or read-only.
+            if self.downloads.duplicate(&t.url, &dest)?.is_none()
+                && db::try_write(&self.db).and_then(|tx| tx.rollback()).is_ok()
             {
                 self.browser_downloads.service.capture.permit = Some(Permit { ticket: t, dest });
-                self.browser_downloads.service.reserved(p, id, true);
-                return Ok(());
-            }
-            if self.downloads.duplicate(&t.url, &dest)?.is_none() && reserve(&self.db, &t).is_ok() {
-                let c = &mut self.browser_downloads.service.capture;
-                c.intents.insert(0, label(id, &t.url)?);
-                c.permit = Some(Permit { ticket: t, dest });
-                self.browser_downloads.service.dirty = true;
+                #[cfg(test)]
+                {
+                    let probe = &mut self.browser_downloads.service.capture;
+                    probe.reserved_count += 1;
+                    if let Some(disconnect) = probe.interrupt.take() {
+                        probe.invalidate();
+                        if disconnect {
+                            self.probe_disconnect();
+                        } else {
+                            self.freeze_downloads().map_err(anyhow::Error::msg)?;
+                            self.pause_for_exit();
+                            self.browser_downloads.service.reserved(p, id, false);
+                        }
+                        return Ok(());
+                    }
+                }
                 self.browser_downloads.service.reserved(p, id, true);
                 return Ok(());
             }
@@ -300,7 +391,7 @@ impl Core {
             return self.browser_intent_form(id, url);
         }
         let tx = db::try_write(&self.db)?;
-        tx.execute("UPDATE firefox_handoffs SET result='rejected',url=NULL WHERE id=?1 AND result='pending'",[id.to_string()])?;
+        ensure!(tx.execute("UPDATE firefox_handoffs SET result='rejected',url=NULL WHERE id=?1 AND result='pending'",[id.to_string()])? == 1);
         tx.commit()?;
         self.finish_intent(id);
         Ok(())
@@ -312,5 +403,30 @@ impl Core {
             .intents
             .retain(|i| i.id != id);
         self.browser_downloads.service.dirty = true;
+    }
+}
+
+#[cfg(test)]
+impl Core {
+    pub(crate) fn probe_capture_status(&self) -> (usize, bool) {
+        let s = &self.browser_downloads.service;
+        (
+            usize::from(s.capture.permit.is_some()),
+            s.ready && s.peers.values().any(|c| c.peer.is_open()),
+        )
+    }
+    pub(crate) fn probe_interrupt(&mut self, disconnect: bool) {
+        self.browser_downloads.service.capture.interrupt = Some(disconnect);
+    }
+    pub(crate) fn probe_drop_reply(&mut self) {
+        self.browser_downloads.service.capture.drop_reply = true;
+    }
+    pub(crate) fn probe_reserved_count(&self) -> u64 {
+        self.browser_downloads.service.capture.reserved_count
+    }
+    pub(crate) fn probe_disconnect(&self) {
+        for c in self.browser_downloads.service.peers.values() {
+            c.peer.close();
+        }
     }
 }

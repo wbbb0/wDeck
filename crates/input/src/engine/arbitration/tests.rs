@@ -10,10 +10,14 @@ struct Sim {
 }
 #[derive(Default)]
 struct Sink {
+    drained: bool,
     obs: Observation,
     delivered: Vec<Step>,
 }
 impl Backend for Sink {
+    fn remote_drained(&mut self) -> bool {
+        self.drained
+    }
     fn remote_point(
         &mut self,
         _button: MouseButton,
@@ -91,8 +95,12 @@ impl Sim {
         s
     }
     fn tick(&mut self, ms: u64, batch: Batch) {
+        self.tick_boundary(ms, batch, true);
+    }
+    fn tick_boundary(&mut self, ms: u64, batch: Batch, drained: bool) {
         self.now += Duration::from_millis(ms);
         let mut sink = Sink {
+            drained,
             obs: self.obs,
             delivered: std::mem::take(&mut self.delivered),
         };
@@ -286,8 +294,7 @@ fn queue_merges_only_adjacent_compatible_deltas_and_overflow_revokes_the_connect
         .is_err());
 }
 
-#[test]
-fn diagonal_excursion_and_return_in_one_batch_cancel_queued_output() {
+fn stick_sim() -> Sim {
     let mut s = Sim::new(Host::External);
     s.tick(
         0,
@@ -304,6 +311,76 @@ fn diagonal_excursion_and_return_in_one_batch_cancel_queued_output() {
         })],
     );
     s.tick(3000, vec![]);
+    s
+}
+
+#[test]
+fn same_batch_must_keep_the_stick_latched_inside_hysteresis() {
+    let mut s = stick_sim();
+    let config = s.engine.preset.stick_for_layer(0, false);
+    let start = config.deadzone + config.hysteresis + 0.01;
+    let between = config.deadzone + config.hysteresis / 2.;
+    assert!(between > config.deadzone && start < 1.);
+    let axis = |normalized| {
+        Ok(PhysicalEvent::Axis {
+            device: 1,
+            axis: Axis::LeftX,
+            raw: 0,
+            normalized,
+        })
+    };
+    s.tick(0, vec![axis(start), axis(between)]);
+    assert!(s.engine.devices[&1].stick_active[0]);
+    s.tick(3000, vec![]);
+    assert_eq!(s.epoch(), 0);
+    assert!(s.control.local_held());
+    s.tick(0, vec![axis(config.deadzone)]);
+    assert!(!s.control.local_held());
+    s.tick(2999, vec![]);
+    assert_eq!(s.epoch(), 0);
+    s.tick(1, vec![]);
+    assert_ne!(s.epoch(), 0);
+    // A brief excursion that actually returns to center must not latch
+    // again on subsequent sub-threshold drift in this same batch.
+    s.tick(0, vec![axis(start), axis(0.), axis(between)]);
+    assert!(!s.control.local_held());
+    s.tick(3000, vec![]);
+    assert_ne!(s.epoch(), 0);
+}
+
+#[test]
+fn unread_fd_retires_the_offer_without_starting_a_fresh_quiet_period() {
+    let mut s = Sim::new(Host::Internal { editor: 5 });
+    s.now = Instant::now();
+    let sent = s.submit(1, Action::Text("test".into()));
+    s.tick(0, vec![]);
+    let offer = s.control.take_editor_offer().unwrap();
+    let old = s.epoch();
+    assert!(!s.obs.pending);
+    s.tick_boundary(0, vec![], false);
+    assert!(s.control.editor_text(offer).is_none());
+    assert_eq!(sent.try_recv().unwrap(), Outcome::Rejected);
+    assert_eq!(s.epoch(), 0);
+    assert_eq!(s.control.status().reason, Reason::Unavailable);
+    assert!(s.control.local_held());
+    for _ in 0..64 {
+        s.tick_boundary(1, vec![], false);
+    }
+    s.tick(0, vec![]);
+    assert_ne!(s.epoch(), old);
+    assert_ne!(s.epoch(), 0);
+    assert!(!s.control.local_held());
+    // A subsequent genuine edge still starts the usual quiet period.
+    s.obs.activity = true;
+    s.tick_boundary(0, vec![], false);
+    s.tick_boundary(2999, vec![], false);
+    s.tick(1, vec![]);
+    assert_ne!(s.epoch(), 0);
+}
+
+#[test]
+fn diagonal_excursion_and_return_in_one_batch_cancel_queued_output() {
+    let mut s = stick_sim();
     let old = s.epoch();
     let blocked = s.submit(1, Action::Click(Mouse::Middle));
     let config = s.engine.preset.stick_for_layer(0, false);

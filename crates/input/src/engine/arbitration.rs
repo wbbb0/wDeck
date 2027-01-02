@@ -152,7 +152,8 @@ impl Engine {
                             });
                             state.axes[axis.index()] = normalized;
                             let m = normalized.hypot(state.axes[axis.index() ^ 1]);
-                            active |= m > 0. && m >= config.deadzone + config.hysteresis;
+                            state.held[index] = stick_engaged(config, m, state.held[index]);
+                            active |= state.held[index];
                         }
                     }
                 }
@@ -181,12 +182,9 @@ impl Engine {
                 let cfg = self.preset.stick_for_layer(i, d.fn_active);
                 let (x, y) = vector(d, i);
                 let m = x.hypot(y);
-                *pressed = if *pressed {
-                    m > cfg.deadzone
-                } else {
-                    m >= cfg.deadzone + cfg.hysteresis && m > 0.
-                };
-                held |= *pressed;
+                *pressed = stick_engaged(cfg, m, *pressed);
+                // An already active mapping can predate remote observation.
+                held |= *pressed || d.stick_active[i];
             }
         }
         held
@@ -211,12 +209,15 @@ impl Engine {
             Target::Disabled => None,
             Target::Game { window } | Target::Ui { window } => Some(window),
         };
+        // A late readable fd or poll error invalidates an offered editor just
+        // like a partial report, without inventing a physical activity edge.
+        let unread = observation.pending || !backend.remote_drained();
         let reason = if !self.remote.trusted || !backend.seat_active() || !backend.seat_authorized()
         {
             Reason::Untrusted
         } else if held || until.is_some() {
             Reason::Local
-        } else if observation.pending
+        } else if unread
             || self.pending
             || self.suspended
             || !self.main_awake
@@ -226,18 +227,12 @@ impl Engine {
         } else {
             Reason::Ready
         };
-        let drained = backend.remote_drained();
         c.set_held(
-            observation.pending
+            unread
                 || held
                 || reason == Reason::Untrusted
-                || self.focus_seat_sequence != backend.active_seat_sequence()
-                || !drained,
+                || self.focus_seat_sequence != backend.active_seat_sequence(),
         );
-        if !drained && reason == Reason::Ready {
-            self.remote.next = None;
-            return Ok(false);
-        }
         let (epoch, target) = c.publish(reason, until, self.generation, window);
         self.remote.next = until;
         if self.remote.epoch != epoch {

@@ -29,6 +29,7 @@ command -v dbus-run-session >/dev/null || { echo "required: dbus-run-session" >&
 /usr/bin/python3 -I -B tests/updates/test_components_bus.py
 /usr/bin/python3 -I -B tests/updates/test_migration_bus.py
 /usr/bin/python3 -I -B tests/updates/test_admin.py
+/usr/bin/python3 -I -B tests/updates/test_retirement.py
 dbus-run-session -- python3 -I -B crates/device/tests/platform_test.py
 if (( $# == 0 )); then
     exit 0

@@ -214,9 +214,20 @@ pub fn submit(
     let (operation, mut data) = request(local, action, route)?;
     data["id"] = json!(expected.id);
     let cmd = command::command("pkexec", &["--disable-internal-agent", HELPER, operation]);
-    match command::run_command(cmd, Some(data), Duration::from_secs(25)) {
+    delivery(
+        command::dispatch(cmd, Some(data), Duration::from_secs(25)),
+        expected,
+    )
+}
+
+fn delivery(
+    result: Result<Vec<u8>, command::DispatchError>,
+    expected: &Operation,
+) -> Result<Receipt, String> {
+    match result {
         Ok(raw) => receipt(&raw, expected),
-        Err(_) => Ok(Receipt::Unconfirmed),
+        Err(command::DispatchError::NotStarted(error)) => Err(error.to_string()),
+        Err(command::DispatchError::Unconfirmed(_)) => Ok(Receipt::Unconfirmed),
     }
 }
 
@@ -453,6 +464,25 @@ mod tests {
             boot_id: Some("1".repeat(32)),
             pending_checksum: None,
         }
+    }
+
+    #[test]
+    fn only_proven_local_rejections_are_safe_to_release_without_a_receipt() {
+        use crate::{command::DispatchError::*, DeviceError};
+        let op = Operation::new("1".repeat(32), &local(), &Action::Rollback).unwrap();
+        for error in [DeviceError::Busy, DeviceError::Unavailable] {
+            assert_eq!(
+                delivery(Err(NotStarted(error)), &op),
+                Err(error.to_string())
+            );
+        }
+        for error in [DeviceError::Unavailable, DeviceError::Timeout] {
+            assert_eq!(
+                delivery(Err(Unconfirmed(error)), &op),
+                Ok(Receipt::Unconfirmed)
+            );
+        }
+        assert_eq!(delivery(Ok(Vec::new()), &op), Ok(Receipt::Unconfirmed));
     }
 
     #[test]

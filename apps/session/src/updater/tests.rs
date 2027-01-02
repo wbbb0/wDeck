@@ -1136,3 +1136,48 @@ fn missing_unit_query_can_still_reconcile_an_earlier_boot_without_resubmission()
     assert!(notice.unwrap().1.contains("无法确认"));
     assert!(!c.armada_locked());
 }
+
+#[test]
+fn explicit_refresh_only_rechecks_the_same_expired_handoff_once() {
+    let db = journal();
+    let mut c = Center::for_platform(&db, true, true);
+    let proposal = transaction_proposal("channel");
+    let intent = jobs::Pending::new(&proposal).unwrap();
+    let operation = intent.operation.clone();
+    assert!(c.record(&db, Some(intent)));
+    c.observe_job(0, Ok(None), jobs::Activity::Unclaimed);
+    c.refresh_handoff();
+    let now = Instant::now();
+    assert!(!c.handoff.due(now));
+    assert!(c.handoff.due(now + Duration::from_secs(27)));
+    // The lock was still held or the authorization precheck was inconclusive.
+    c.observe_job(0, Ok(None), jobs::Activity::Unclaimed);
+    assert!(c.armada_locked() && !c.active());
+    assert!(!c.handoff.due(now + Duration::from_secs(300)));
+    for _ in 0..2 {
+        c.refresh_handoff();
+        c.refresh_handoff();
+        assert!(c.next_job.is_some() && c.handoff.due(now));
+        assert!(!c.handoff.due(now));
+        c.polling = true;
+        c.refresh_handoff();
+        assert!(!c.handoff.due(now));
+        c.observe_job(0, Ok(None), jobs::Activity::Unclaimed);
+        assert!(!c.handoff.due(now + Duration::from_secs(300)));
+        assert_eq!(c.expected.as_ref().unwrap().operation, operation);
+        assert!(!c.proposal_current(&proposal));
+        assert!(c.rx.is_empty() && !c.submitting);
+    }
+    let failed = os::Job {
+        id: operation.id,
+        action: operation.action,
+        target: operation.target,
+        state: "failed".into(),
+        progress: None,
+        error: Some("interrupted".into()),
+    };
+    c.observe_job(0, Ok(Some(failed)), jobs::Activity::Idle);
+    assert!(c.record(&db, None));
+    c.refresh_handoff();
+    assert!(!c.handoff.due(now) && !c.armada_locked());
+}

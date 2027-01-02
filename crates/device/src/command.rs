@@ -225,12 +225,12 @@ fn run_process(
     if !live() {
         return Err(DeviceError::Inactive);
     }
-    if request.is_some() {
-        command.stdin(Stdio::piped());
-    }
     #[cfg(unix)]
     if command.get_program() == "/usr/bin/pkexec" {
         return privileged::run(command, request, timeout);
+    }
+    if request.is_some() {
+        command.stdin(Stdio::piped());
     }
     let mut child = command.spawn().map_err(|_| DeviceError::Unavailable)?;
     if !live() {
@@ -369,6 +369,9 @@ fn revoked_command_does_not_spawn_and_reaps_a_running_child() {
 // Bound these calls independently of the device queue. On timeout the sole
 // I/O worker closes both pipes, then keeps the permit until the child exits.
 #[cfg(unix)]
+pub(crate) use privileged::{dispatch, DispatchError};
+
+#[cfg(unix)]
 mod privileged {
     use super::*;
     use std::{
@@ -387,15 +390,33 @@ mod privileged {
         }
     }
 
-    pub(super) fn run(
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum DispatchError {
+        NotStarted(DeviceError),
+        Unconfirmed(DeviceError),
+    }
+
+    pub(super) fn run(cmd: Command, request: Option<Value>, timeout: Duration) -> Result<Vec<u8>> {
+        dispatch(cmd, request, timeout).map_err(|error| match error {
+            DispatchError::NotStarted(e) | DispatchError::Unconfirmed(e) => e,
+        })
+    }
+
+    /// Keep pre-spawn rejection distinct from any possibly delivered request.
+    /// A caller timeout cannot prove how far the I/O worker got.
+    pub(crate) fn dispatch(
         mut cmd: Command,
         request: Option<Value>,
         timeout: Duration,
-    ) -> Result<Vec<u8>> {
+    ) -> std::result::Result<Vec<u8>, DispatchError> {
+        use DispatchError::{NotStarted, Unconfirmed};
+        if request.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
         let active = IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
         let permit = Permit;
         if active >= 2 {
-            return Err(DeviceError::Busy);
+            return Err(NotStarted(DeviceError::Busy));
         }
         let end = Instant::now() + timeout;
         let (tx, rx) = channel();
@@ -404,25 +425,31 @@ mod privileged {
             .spawn(move || {
                 let _permit = permit;
                 if Instant::now() >= end {
-                    let _ = tx.send(Err(DeviceError::Timeout));
+                    let _ = tx.send(Err(Unconfirmed(DeviceError::Timeout)));
                     return;
                 }
                 let Ok(mut child) = cmd.spawn() else {
-                    let _ = tx.send(Err(DeviceError::Unavailable));
+                    let _ = tx.send(Err(NotStarted(DeviceError::Unavailable)));
                     return;
                 };
                 let reply = exchange(&mut child, request, end);
                 let status = child.wait();
-                let _ = tx.send(reply.and_then(|out| match status {
-                    Ok(s) if s.success() => Ok(out),
-                    _ => Err(DeviceError::Unavailable),
-                }));
+                let _ = tx.send(
+                    reply
+                        .and_then(|out| match status {
+                            Ok(s) if s.success() => Ok(out),
+                            _ => Err(DeviceError::Unavailable),
+                        })
+                        .map_err(Unconfirmed),
+                );
             })
-            .map_err(|_| DeviceError::Unavailable)?;
+            .map_err(|_| NotStarted(DeviceError::Unavailable))?;
         rx.recv_timeout(end.saturating_duration_since(Instant::now()))
-            .map_err(|e| match e {
-                RecvTimeoutError::Timeout => DeviceError::Timeout,
-                RecvTimeoutError::Disconnected => DeviceError::Unavailable,
+            .map_err(|e| {
+                Unconfirmed(match e {
+                    RecvTimeoutError::Timeout => DeviceError::Timeout,
+                    RecvTimeoutError::Disconnected => DeviceError::Unavailable,
+                })
             })?
     }
 
@@ -500,17 +527,30 @@ mod privileged {
         let open = delayed("open");
         let closed = delayed("close");
         let third = run(command("true", &[]), None, Duration::from_secs(1));
+        let not_sent = dispatch(command("true", &[]), None, Duration::from_secs(1));
         std::fs::write(&release, b"go").unwrap();
         assert_eq!(open, Err(DeviceError::Timeout));
         assert_eq!(closed, Err(DeviceError::Timeout));
         assert_eq!(third, Err(DeviceError::Busy));
+        assert_eq!(not_sent, Err(DispatchError::NotStarted(DeviceError::Busy)));
         let until = Instant::now() + Duration::from_secs(3);
         while IN_FLIGHT.load(Ordering::Relaxed) != 0 && Instant::now() < until {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(IN_FLIGHT.load(Ordering::Relaxed), 0);
-        let mut echo = command("cat", &[]);
-        echo.stdin(Stdio::piped());
+        assert_eq!(
+            dispatch(
+                Command::new(fixture.path().join("no-program")),
+                None,
+                Duration::from_secs(2)
+            ),
+            Err(DispatchError::NotStarted(DeviceError::Unavailable))
+        );
+        assert_eq!(
+            dispatch(command("false", &[]), None, Duration::from_secs(2)),
+            Err(DispatchError::Unconfirmed(DeviceError::Unavailable))
+        );
+        let echo = command("cat", &[]);
         assert_eq!(
             run(
                 echo,

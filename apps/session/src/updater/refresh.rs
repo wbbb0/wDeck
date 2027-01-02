@@ -81,6 +81,9 @@ impl Core {
             screen,
             Screen::Hub | Screen::Armada | Screen::ArmadaAdvanced | Screen::Components
         ) {
+            if explicit {
+                u.refresh_handoff();
+            }
             u.os_probe(Request::Local);
         }
         if matches!(screen, Screen::Hub | Screen::Steam) {

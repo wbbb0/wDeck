@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use wdeck_storage::downloads::Destination;
 
+#[cfg(test)]
+mod experiment;
+
 struct Ticket {
     port: Uuid,
     profile: Uuid,
@@ -32,6 +35,8 @@ struct Permit {
 #[derive(Default)]
 pub(super) struct Capture {
     pub intents: Vec<Intent>,
+    #[cfg(test)]
+    experiment: bool,
     check: Option<Check>,
     permit: Option<Permit>,
 }
@@ -151,6 +156,10 @@ impl Core {
             && m["expires"]
                 .as_i64()
                 .is_some_and(|e| (1..=4000).contains(&e.saturating_sub(db::now())));
+        #[cfg(test)]
+        if valid && kind == "commit" && service.capture.experiment {
+            self.probe_confirm(port, id, profile)?;
+        }
         let previous = status(&self.db, id, profile)?;
         if kind == "reserve" {
             if !valid
@@ -259,6 +268,14 @@ impl Core {
         let t = cap.check.take().unwrap().ticket;
         let (p, id) = (t.port, t.id);
         if let Some(dest) = result.filter(|_| self.live_ticket(&t)) {
+            #[cfg(test)]
+            if self.browser_downloads.service.capture.experiment
+                && self.downloads.duplicate(&t.url, &dest)?.is_none()
+            {
+                self.browser_downloads.service.capture.permit = Some(Permit { ticket: t, dest });
+                self.browser_downloads.service.reserved(p, id, true);
+                return Ok(());
+            }
             if self.downloads.duplicate(&t.url, &dest)?.is_none() && reserve(&self.db, &t).is_ok() {
                 let c = &mut self.browser_downloads.service.capture;
                 c.intents.insert(0, label(id, &t.url)?);

@@ -970,12 +970,19 @@ mod tests {
         assert!(!n.exists(&local.id, local.generation));
         expand(&mut n, &home);
         assert_eq!(
+            n.page(true).field("notices.task").unwrap().control,
+            wdeck_protocol::Control::Jump
+        );
+        assert_eq!(
             n.action(n.serial, "notices.task").unwrap(),
             Effect::Task("home".into())
         );
         assert!(n.active(&native.id, native.generation));
         expand(&mut n, &native);
-        assert!(n.page(true).field("notices.action.0").is_some());
+        assert_eq!(
+            n.page(true).field("notices.action.0").unwrap().control,
+            wdeck_protocol::Control::Action
+        );
         assert!(sent.is_empty());
     }
 

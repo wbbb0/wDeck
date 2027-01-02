@@ -100,6 +100,7 @@ fn settings(s: Status<'_>, rules: usize) -> Page {
         }
         p.push(
             Field::new("rules", "直链规则")
+                .child()
                 .value(rules.to_string())
                 .off(s.busy),
         );
@@ -135,6 +136,7 @@ fn rules_page(rules: &[Rule], editable: bool) -> Page {
     for rule in rules {
         p.push(
             Field::new(format!("rule.{}", rule.id), &rule.origin)
+                .child()
                 .note(&rule.url)
                 .value(if rule.enabled {
                     "已启用"
@@ -148,7 +150,7 @@ fn rules_page(rules: &[Rule], editable: bool) -> Page {
 
 impl Core {
     pub(super) fn browser_settings_link(&self) -> Field {
-        Field::new("browser", "浏览器下载").value(format!(
+        Field::new("browser", "浏览器下载").child().value(format!(
             "Firefox · {}",
             label(self.browser_downloads.status().state)
         ))
@@ -389,6 +391,10 @@ mod tests {
         assert!(offline.accepts(offline.revision, "show", "false"));
         assert!(!offline.accepts(offline.revision, "mode", "1"));
         assert!(offline.accepts(offline.revision, "rules", ""));
+        for view in [page, offline] {
+            assert_eq!(view.field("rules").unwrap().control, Control::Link);
+            assert_eq!(view.field("check").unwrap().control, Control::Action);
+        }
     }
 
     #[test]

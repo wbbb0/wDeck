@@ -452,7 +452,7 @@ impl Core {
         page.art = art;
         page.push(Field::new("status", stage.detail()).readonly());
         if self.switchable_task(id) {
-            page.push(Field::new("visit", "切换到窗口").action());
+            page.push(Field::new("visit", "切换到窗口").jump());
         } else if let Some(exit) = self.background_exit(id) {
             page.push(Field::new("stop", exit.action().label()).action());
         }
@@ -470,9 +470,9 @@ impl Core {
             }
             if let Some(game) = game {
                 if matches!(failure, Failure::Player(_)) && game.steam.is_none() {
-                    page.push(Field::new("saves", "存档管理").action());
+                    page.push(Field::new("saves", "存档管理").jump());
                 }
-                page.push(Field::new("options", "游戏管理").action());
+                page.push(Field::new("options", "游戏管理").jump());
             }
         }
         page

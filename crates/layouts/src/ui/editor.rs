@@ -113,9 +113,8 @@ impl Layouts {
             Action::Save,
         );
         model.button("layout.layer", "切换编辑层", Action::ChangeLayer);
-        model.button(
-            "layout.options",
-            "布局选项",
+        model.add(
+            Field::new("layout.options", "布局选项").child(),
             Action::Open(View::EditorOptions),
         );
 
@@ -161,7 +160,7 @@ impl Layouts {
                 Field::new(&key, label)
                     .value(part.map_value(self, &preset, draft.fn_layer))
                     .note(note)
-                    .action(),
+                    .child(),
                 Action::Open(view),
             );
             items.push(MapItem {
@@ -195,9 +194,8 @@ impl Layouts {
                     .keep_edit(),
                 Action::DraftName,
             ),
-            EditTarget::Named(id) if preset.mode.game_mappings() => model.button(
-                "layout.speed",
-                "摇杆鼠标灵敏度",
+            EditTarget::Named(id) if preset.mode.game_mappings() => model.add(
+                Field::new("layout.speed", "摇杆鼠标灵敏度").child(),
                 Action::Open(View::Sensitivity(id.clone())),
             ),
             _ => {}
@@ -268,7 +266,7 @@ impl Layouts {
                 } else {
                     "继承上一级"
                 })
-                .action(),
+                .child(),
             Action::Open(View::Directions),
         );
         if !self.has_editable_button(Button::LeftTrigger)
@@ -516,7 +514,7 @@ impl Layouts {
                 if let Some(group) = ButtonGroup::of(button) {
                     let mut field =
                         Field::new("layout.binding.group", format!("{}整组设置", group.title()))
-                            .action();
+                            .menu();
                     field.inline = true;
                     model.add(field, Action::Open(View::Group(button, tab)));
                 }
@@ -597,13 +595,16 @@ impl Layouts {
             Action::StickMode(right, modes),
         );
         if draft.lower.mode.game_mappings() {
-            model.button(
-                "layout.stick.custom",
-                if selected == Custom {
-                    "编辑四个方向"
-                } else {
-                    "自定义方向"
-                },
+            model.add(
+                Field::new(
+                    "layout.stick.custom",
+                    if selected == Custom {
+                        "编辑四个方向"
+                    } else {
+                        "自定义方向"
+                    },
+                )
+                .child(),
                 Action::Custom(GroupSource::Stick(right)),
             );
         }

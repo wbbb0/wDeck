@@ -70,9 +70,13 @@ fn protocol_filter_and_connection_relative_roots_are_enforced() {
         assert!(!destination(&ftp, &ftp.root()));
         assert!(!connections(&[ftp]).note.is_empty());
     }
-    assert!(connections(&[web.clone()])
-        .field(&connection_key(&web))
-        .is_some());
+    assert_eq!(
+        connections(std::slice::from_ref(&web))
+            .field(&connection_key(&web))
+            .unwrap()
+            .control,
+        Control::Link
+    );
 }
 
 #[test]
@@ -114,6 +118,8 @@ fn stale_or_disabled_never_probes_and_stale_targets_remain_enabled() {
         );
         assert!(stale.accepts(0, "enabled", "false"));
         assert!(stale.field("target").unwrap().detail.contains("重新选择"));
+        assert_eq!(stale.field("target").unwrap().control, Control::Link);
+        assert_eq!(stale.field("sync").unwrap().control, Control::Action);
         assert!(!stale.accepts(0, "sync", "") && !stale.accepts(0, "test", ""));
         assert!(config.enabled);
         assert_eq!(config.target.as_ref().unwrap().revision, 3);
@@ -148,7 +154,10 @@ fn picker_honors_ticket_login_age_and_page_scope() -> Result<()> {
         panic!("listing lost")
     };
     assert!(dir.current());
-    assert!(dir.page(&web).field("up").is_none());
+    let page = dir.page(&web);
+    assert!(page.field("up").is_none());
+    assert_eq!(page.field("choose").unwrap().control, Control::Action);
+    assert_eq!(page.field("folder.0").unwrap().control, Control::Link);
     assert_eq!(dir.child("folder.0").unwrap().parts, ["1"]);
     assert!(dir.child("folder...").is_none());
     assert!(dir.child(&format!("folder.{PAGE_SIZE}")).is_none());

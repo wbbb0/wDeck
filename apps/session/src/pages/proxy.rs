@@ -287,9 +287,11 @@ fn overview(settings: &Settings, facts: &Networks) -> Page {
     };
     page.push(current.section("当前主网络"));
     page.push(
-        Field::new("profiles", "代理清单").value(format!("{} 项", settings.profiles().len())),
+        Field::new("profiles", "代理清单")
+            .child()
+            .value(format!("{} 项", settings.profiles().len())),
     );
-    page.push(Field::new("bindings", "关联网络").value(format!(
+    page.push(Field::new("bindings", "关联网络").child().value(format!(
         "{} 项",
         settings.saved_bindings().len() + settings.temporary_bindings().count()
     )));
@@ -323,7 +325,7 @@ fn list(settings: &Settings, bypass: bool) -> Page {
     let mut page = if bypass {
         let mut p = Page::new("proxy.bypass", "绕过代理");
         for (i, entry) in settings.bypass().iter().enumerate() {
-            p.push(Field::new(format!("rule.{i}"), entry));
+            p.push(Field::new(format!("rule.{i}"), entry).child());
         }
         if settings.bypass().is_empty() {
             p.push(Field::new("empty", "暂无绕过规则").readonly());
@@ -331,9 +333,14 @@ fn list(settings: &Settings, bypass: bool) -> Page {
         p
     } else {
         let mut p = Page::new("proxy.profiles", "代理清单");
-        p.push(Field::new("bypass", "绕过代理").value(format!("{} 项", settings.bypass().len())));
+        p.push(
+            Field::new("bypass", "绕过代理")
+                .child()
+                .value(format!("{} 项", settings.bypass().len())),
+        );
         for (index, profile) in settings.profiles().iter().enumerate() {
             let mut field = Field::new(format!("profile.{}", profile.id), &profile.name)
+                .child()
                 .note(profile.endpoint.label())
                 .value(format!(
                     "{} 个网络",
@@ -346,7 +353,11 @@ fn list(settings: &Settings, bypass: bool) -> Page {
         }
         p
     };
-    page.push(Field::new("add", "添加").confirm(Emphasis::Primary));
+    page.push(
+        Field::new("add", "添加")
+            .child()
+            .footer(Nav::Y, Emphasis::Primary),
+    );
     page.editable_list(false)
 }
 

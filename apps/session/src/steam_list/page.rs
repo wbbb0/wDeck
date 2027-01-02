@@ -1,14 +1,13 @@
 use super::*;
 use wdeck_protocol::{Emphasis, Field, Page};
 
-fn action(key: &str, label: &str) -> Field {
-    Field::new(key, label).action()
-}
 fn back() -> Field {
     Field::new("list-back", "返回").cancel()
 }
 fn client() -> Field {
-    action("list-client", "在 Steam 看完整库").glyph("steam")
+    Field::new("list-client", "在 Steam 看完整库")
+        .jump()
+        .glyph("steam")
 }
 fn confirm(key: &str, label: &str) -> Field {
     Field::new(key, label).confirm(Emphasis::Primary)
@@ -163,12 +162,16 @@ impl State {
                     .map(|h| {
                         Field::new(format!("list-open/{}", h.id), &h.name)
                             .note(format!("{} 项", h.count))
-                            .action()
+                            .child()
                     })
                     .collect();
                 fields.extend([
-                    action("list-new", "新建清单").off(self.lists.len() >= store::MAX_LISTS),
-                    action("list-new-import", "导入清单").off(self.lists.len() >= store::MAX_LISTS),
+                    Field::new("list-new", "新建清单")
+                        .child()
+                        .off(self.lists.len() >= store::MAX_LISTS),
+                    Field::new("list-new-import", "导入清单")
+                        .child()
+                        .off(self.lists.len() >= store::MAX_LISTS),
                     client(),
                     back(),
                 ]);
@@ -180,8 +183,10 @@ impl State {
                 let Some(data) = &self.content else {
                     let restore = self.selected.as_ref().is_some_and(|h| h.restorable);
                     return Page::new("steam-list-empty", list_name).fields([
-                        action("list-restore", "核对导入前恢复点").off(!restore),
-                        action("list-delete", "删除本地清单").danger(),
+                        Field::new("list-restore", "核对导入前恢复点")
+                            .child()
+                            .off(!restore),
+                        Field::new("list-delete", "删除本地清单").danger(),
                         back(),
                         client(),
                     ]);
@@ -222,7 +227,7 @@ impl State {
                                         state_label(self.status(id)),
                                         game.source.label()
                                     ))
-                                    .action(),
+                                    .child(),
                             )
                         }),
                 );
@@ -230,13 +235,16 @@ impl State {
                     fields.push(Field::new("last-import", "导入来源").note(note).readonly());
                 }
                 fields.extend([
-                    action("list-add", "添加游戏").off(data.games.len() >= input::MAX_GAMES),
-                    action("list-pick", "导入清单"),
-                    action("list-scan", "检查本机安装"),
-                    action("list-name", "重命名清单"),
-                    action("list-restore", "恢复导入前的清单")
+                    Field::new("list-add", "添加游戏")
+                        .child()
+                        .off(data.games.len() >= input::MAX_GAMES),
+                    Field::new("list-pick", "导入清单").jump(),
+                    Field::new("list-scan", "检查本机安装"),
+                    Field::new("list-name", "重命名清单").child(),
+                    Field::new("list-restore", "恢复导入前的清单")
+                        .child()
                         .off(!self.selected.as_ref().is_some_and(|h| h.restorable)),
-                    action("list-delete", "删除本地清单").danger(),
+                    Field::new("list-delete", "删除本地清单").danger(),
                     client(),
                     back(),
                 ]);
@@ -276,27 +284,30 @@ impl State {
                     fields.push(Field::new("app-kind", "本机目录将该条目标为非游戏").readonly());
                 } else if state == SteamPresenceKind::Installed {
                     match self.library_game(*id, records) {
-                        Some(r) => fields.push(action(
-                            "list-game-details",
-                            if r.hidden {
-                                "查看已隐藏游戏"
-                            } else {
-                                "查看游戏库条目"
-                            },
-                        )),
+                        Some(r) => fields.push(
+                            Field::new(
+                                "list-game-details",
+                                if r.hidden {
+                                    "查看已隐藏游戏"
+                                } else {
+                                    "查看游戏库条目"
+                                },
+                            )
+                            .jump(),
+                        ),
                         None => fields.push(Field::new("sync", "游戏库同步中").readonly()),
                     }
                 } else if state == SteamPresenceKind::Absent {
-                    fields.push(action("list-install", "用 Steam 安装"));
+                    fields.push(Field::new("list-install", "用 Steam 安装"));
                     if kind.is_none() {
                         fields.push(Field::new("app-kind", "条目类型待 Steam 核实").readonly());
                     }
                 }
                 fields.extend([
-                    action("list-scan", "检查本机安装"),
+                    Field::new("list-scan", "检查本机安装"),
                     client(),
-                    action("list-edit", "编辑标题和标注"),
-                    action("list-remove", "从清单移除").danger(),
+                    Field::new("list-edit", "编辑标题和标注").child(),
+                    Field::new("list-remove", "从清单移除").danger(),
                     back(),
                 ]);
                 Page::new("steam-list-detail", self.title(game))
@@ -465,7 +476,7 @@ impl State {
                     );
                     if new_name.is_none() {
                         fields.push(
-                            action("list-replace", "核对并替换清单")
+                            Field::new("list-replace", "核对并替换清单")
                                 .danger()
                                 .off(!preview.can_replace()),
                         );

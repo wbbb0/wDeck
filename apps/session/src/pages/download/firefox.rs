@@ -60,16 +60,22 @@ fn quick_action(t: &FirefoxTask) -> Option<(&'static str, Action)> {
     }
 }
 
+fn quick_presentation(t: &FirefoxTask) -> Option<(&'static str, Option<Navigation>)> {
+    quick_action(t).map(|(label, action)| {
+        (
+            label,
+            matches!(action, Action::Locate(_)).then_some(Navigation::Jump),
+        )
+    })
+}
+
 pub(super) fn row(t: &FirefoxTask) -> Field {
+    let (label, navigation) = quick_presentation(t).unwrap_or_default();
     let mut f = Field::new(format!("firefox.{}", t.id), &t.name)
         .glyph(glyph(&t.name))
         .note(format!("Firefox · {}", progress(t)))
         .value(status(t))
-        .download(
-            t.received,
-            t.total.unwrap_or(0),
-            quick_action(t).map_or("", |a| a.0),
-        );
+        .download_with_navigation(t.received, t.total.unwrap_or(0), label, navigation);
     f.control_generation = t.revision;
     if attention(t) {
         f = f.danger();
@@ -82,7 +88,7 @@ pub(super) fn intent_row(i: &Intent) -> Field {
         .glyph(glyph(&i.name))
         .note(format!("来自 Firefox · {}", i.origin))
         .value("待确认")
-        .download(0, 0, "查看")
+        .download_with_navigation(0, 0, "查看", Some(Navigation::Child))
 }
 
 pub(super) fn task_page(t: &FirefoxTask, page: TaskPage) -> Page {
@@ -120,16 +126,24 @@ pub(super) fn task_page(t: &FirefoxTask, page: TaskPage) -> Page {
                     p.push(Field::new("error", error).danger().readonly());
                 }
             }
-            if let Some((label, _)) = quick_action(t) {
-                p.push(Field::new("quick", label).primary());
+            if let Some(quick) = quick_presentation(t) {
+                p.push(quick_field(quick));
             }
             if active && t.state == TaskState::Completed && t.exists {
                 let (import, patch) = files::actions(Path::new(&t.name));
                 if import {
-                    p.push(Field::new("import", "导入游戏").note("重新选择已下载的文件"));
+                    p.push(
+                        Field::new("import", "导入游戏")
+                            .jump()
+                            .note("重新选择已下载的文件"),
+                    );
                 }
                 if patch {
-                    p.push(Field::new("patch", "安装补丁").note("重新选择已下载的文件"));
+                    p.push(
+                        Field::new("patch", "安装补丁")
+                            .jump()
+                            .note("重新选择已下载的文件"),
+                    );
                 }
             }
             if active && t.cancel && !finished(t) {
@@ -277,7 +291,7 @@ impl Core {
             .note("请先核对 Firefox 的下载列表，避免重复下载。");
         p.path("name", "文件名", Path::new(&i.name));
         p.path("origin", "来自 Firefox", Path::new(&i.origin));
-        p.push(Field::new("recover", "确认保存位置").primary());
+        p.push(Field::new("recover", "确认保存位置").jump().primary());
         p.push(Field::new("discard", "放弃下载").danger());
         p
     }
@@ -393,8 +407,24 @@ mod tests {
                 t.exists = exists;
                 t.name = name.into();
                 let p = task_page(&t, page);
+                let shown = row(&t);
+                assert_eq!(shown.control.navigation(), Some(Navigation::Child));
+                let Control::Download {
+                    quick_navigation, ..
+                } = shown.control
+                else {
+                    panic!()
+                };
+                let locate = state == TaskState::Completed && exists;
+                assert_eq!(quick_navigation, locate.then_some(Navigation::Jump));
+                if let Some(button) = p.field("quick") {
+                    assert_eq!(button.control.navigation(), quick_navigation);
+                }
                 for key in ["import", "patch"] {
                     assert_eq!(p.accepts(p.revision, key, ""), allowed);
+                    if allowed {
+                        assert_eq!(p.field(key).unwrap().control, Control::Jump);
+                    }
                 }
             }
         }

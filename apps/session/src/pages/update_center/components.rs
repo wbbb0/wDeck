@@ -41,7 +41,11 @@ impl Core {
                 } else {
                     "已连接"
                 };
-                page.push(Field::new("component.power", "电源与风扇助手").value(value));
+                page.push(
+                    Field::new("component.power", "电源与风扇助手")
+                        .jump()
+                        .value(value),
+                );
             }
         }
         if self.shortcut_supported() {
@@ -73,12 +77,18 @@ impl Core {
             }
             page.push(field);
             page.push(
-                Field::new("component.startup", "开机启动").value(self.control.startup.summary()),
+                Field::new("component.startup", "开机启动")
+                    .jump()
+                    .value(self.control.startup.summary()),
             );
         }
         if self.control.debug_dark.supported() {
             let dark = self.control.debug_dark.field(Field::new("", ""));
-            page.push(Field::new("component.dark", "插电调试暗屏").value(dark.value));
+            page.push(
+                Field::new("component.dark", "插电调试暗屏")
+                    .jump()
+                    .value(dark.value),
+            );
         }
         let browser = self.browser_downloads.status();
         if browser.state != Browser::Disabled {
@@ -97,14 +107,24 @@ impl Core {
                 _ if self.has_application("org.mozilla.firefox.desktop") => "浏览器未运行",
                 _ => "未检测到浏览器",
             };
-            let mut field = Field::new("component.firefox", "Firefox 下载助手").value(state);
+            let mut field = Field::new("component.firefox", "Firefox 下载助手")
+                .jump()
+                .value(state);
             if matches!(browser.state, Browser::Repair | Browser::Connected) {
                 field = field.note(browser.reason);
             }
             page.push(field);
         }
-        page.push(Field::new("component.steam", "Steam 客户端").value(self.steam_summary()));
-        page.push(Field::new("component.proxy", "网络代理").note("管理 Steam 客户端与更新代理"));
+        page.push(
+            Field::new("component.steam", "Steam 客户端")
+                .jump()
+                .value(self.steam_summary()),
+        );
+        page.push(
+            Field::new("component.proxy", "网络代理")
+                .jump()
+                .note("管理 Steam 客户端与更新代理"),
+        );
         if self.shortcut_supported() {
             page.push(
                 Field::new("component.check", "重新检查")

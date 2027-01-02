@@ -2330,6 +2330,8 @@ fn library_is_grouped_and_preview_is_read_only() {
         assert!(ui.edit(&db, page.revision, old, "").is_err());
     }
     for key in ["layout.preset.desktop", "layout.preset.xbox"] {
+        assert_eq!(field(&page, key).control, Control::Link);
+        assert_eq!(field(&page, "layout.defaults").control, Control::Action);
         let layer = page.layout_library.as_ref().unwrap().fn_layer;
         edit(&mut ui, &db, &mut page, "layout.layer", "");
         let preview = page.layout_library.as_ref().unwrap();
@@ -2354,6 +2356,9 @@ fn library_is_grouped_and_preview_is_read_only() {
         }
         edit(&mut ui, &db, &mut page, key, "");
         assert_eq!(page.device_map.as_ref().unwrap().fn_layer, !layer);
+        for entry in ["layout.options", "layout.button.South", "layout.stick.left"] {
+            assert_eq!(field(&page, entry).control, Control::Link);
+        }
         edit(&mut ui, &db, &mut page, "layout.back", "");
         assert_eq!(page.id, "layout.library");
         assert_eq!(page.layout_library.as_ref().unwrap().fn_layer, !layer);
@@ -2767,6 +2772,9 @@ fn deleting_the_default_rechecks_game_count_and_preserves_unrelated_choices() {
     assert_eq!(field(&page, &page.cursor).section, "我的预设");
     let more = format!("layout.more.{id}");
     let set = format!("layout.default.{id}");
+    assert_eq!(field(&page, &set).control, Control::Action);
+    assert_eq!(field(&page, &more).control, Control::Menu);
+    assert_eq!(field(&page, &page.cursor).control, Control::Link);
     assert!(edit(&mut ui, &db, &mut page, &set, "").default_changed);
     let Control::Choice { items, index } = &field(&page, "layout.assign").control else {
         panic!()
@@ -2793,8 +2801,13 @@ fn deleting_the_default_rechecks_game_count_and_preserves_unrelated_choices() {
     let mut game = ui.open(&db, Some(&other)).unwrap().page.unwrap();
     choose(&mut ui, &db, &mut game, "layout.assign", "Xbox 手柄");
     page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    assert_eq!(field(&page, "layout.library").control, Control::Jump);
+    assert_eq!(field(&page, "layout.owner_edit").control, Control::Link);
     edit(&mut ui, &db, &mut page, "layout.library", "");
     edit(&mut ui, &db, &mut page, &more, "");
+    assert_eq!(field(&page, "layout.copy").control, Control::Link);
+    assert_eq!(field(&page, "layout.rename").control, Control::Action);
+    assert_eq!(field(&page, "layout.delete").control, Control::Action);
     assert_eq!(
         page.fields
             .iter()

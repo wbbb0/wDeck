@@ -61,7 +61,7 @@ pub(super) fn settings_page(config: &HudConfig) -> Page {
     let mut page = Page::new("hud", "性能浮层");
     page.push(Field::new("hud.enabled", "显示性能浮层").toggle(config.enabled));
     page.fields.extend(appearance_fields(config));
-    page.push(Field::new("hud.editor", "布局与项目"));
+    page.push(Field::new("hud.editor", "布局与项目").child());
     page
 }
 

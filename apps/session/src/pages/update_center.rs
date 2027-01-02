@@ -308,7 +308,7 @@ impl Core {
         // inserts the action must not issue a new cursor request.
         let promote = self.frontend_offer();
         if promote {
-            self.frontend_actions(&mut page);
+            self.frontend_actions(&mut page, Screen::Hub);
         }
         let check = Field::new(
             "online",
@@ -324,6 +324,7 @@ impl Core {
         if u.armada_supported() {
             page.push(
                 Field::new("armada", "Armada 系统")
+                    .child()
                     .section("系统与应用")
                     .value(self.armada_summary())
                     .note(u.system.local.as_ref().map_or("", |l| l.current.as_str())),
@@ -332,6 +333,7 @@ impl Core {
         }
         page.push(
             Field::new("client", "Steam 客户端")
+                .child()
                 .glyph("steam")
                 .value(self.steam_summary()),
         );
@@ -352,9 +354,13 @@ impl Core {
         } else {
             &f.message
         };
-        page.push(Field::new("version.wdeck", "wDeck").value(frontend_status));
+        page.push(
+            Field::new("version.wdeck", "wDeck")
+                .child()
+                .value(frontend_status),
+        );
         if !promote {
-            self.frontend_actions(&mut page);
+            self.frontend_actions(&mut page, Screen::Hub);
         }
         let b = &u.banana;
         let banana_status = if b.busy() {
@@ -376,12 +382,13 @@ impl Core {
         };
         page.push(
             Field::new("updates.banana", "Banana Native")
+                .child()
                 .section("运行器")
                 .value(banana_status)
                 .note(b.current().map_or("", |v| v.tag.as_str())),
         );
         self.banana_actions(&mut page);
-        page.push(Field::new("advanced", "高级选项"));
+        page.push(Field::new("advanced", "高级选项").child());
         page
     }
 
@@ -442,7 +449,7 @@ impl Core {
         }
         self.armada_actions(&mut page);
         page.push(check_button(u.active() || u.system.checking()));
-        page.push(Field::new("armada.advanced", "通道与恢复"));
+        page.push(Field::new("armada.advanced", "通道与恢复").child());
         page
     }
 
@@ -550,7 +557,7 @@ impl Core {
         !f.busy() && f.offer(false).is_some()
     }
 
-    fn frontend_actions(&self, page: &mut Page) {
+    fn frontend_actions(&self, page: &mut Page, source: Screen) {
         let f = &self.updater.frontend;
         if f.busy() {
             let mut field = progress("frontend.progress", &f.progress);
@@ -593,10 +600,13 @@ impl Core {
             };
             page.push(action.action().primary());
             if let Some(notes) = &status.notes {
-                page.push(
-                    Field::new("frontend.notes", "更新说明")
-                        .note(notes.lines().next().unwrap_or_default()),
-                );
+                let notes = Field::new("frontend.notes", "更新说明")
+                    .note(notes.lines().next().unwrap_or_default());
+                page.push(if source == Screen::Hub {
+                    notes.jump()
+                } else {
+                    notes.child()
+                });
             }
         }
     }
@@ -612,7 +622,7 @@ impl Core {
             ));
             return page.note("开发和诊断会话不切换安装版本");
         }
-        self.frontend_actions(&mut page);
+        self.frontend_actions(&mut page, Screen::Frontend);
         if f.busy() {
             page.revision = f.generation;
             if f.cancellable() {
@@ -633,8 +643,8 @@ impl Core {
                     page.push(check_button(false));
                 }
             }
-            page.push(Field::new("frontend.components", "组件详情"));
-            page.push(Field::new("frontend.advanced", "版本与恢复"));
+            page.push(Field::new("frontend.components", "组件详情").child());
+            page.push(Field::new("frontend.advanced", "版本与恢复").child());
         }
         page
     }
@@ -765,7 +775,7 @@ impl Core {
             }
         } else {
             page.push(check_button(false));
-            page.push(Field::new("banana.advanced", "版本与恢复"));
+            page.push(Field::new("banana.advanced", "版本与恢复").child());
         }
         page
     }
@@ -779,7 +789,9 @@ impl Core {
                 "上次成功检查",
                 when((b.last > 0).then_some(b.last)),
             ),
-            Field::new("banana.proxy", "网络代理").note("运行器和准备工具使用 wDeck 代理"),
+            Field::new("banana.proxy", "网络代理")
+                .jump()
+                .note("运行器和准备工具使用 wDeck 代理"),
         ]);
         if b.current().is_some() {
             page.push(row(
@@ -835,8 +847,8 @@ impl Core {
             Screen::Hub => self.hub(),
             Screen::Advanced => {
                 let mut page = Page::new("updates.advanced", "高级选项").fields([
-                    Field::new("preferences", "更新设置"),
-                    Field::new("updates.diagnostics", "本机诊断"),
+                    Field::new("preferences", "更新设置").child(),
+                    Field::new("updates.diagnostics", "本机诊断").child(),
                 ]);
                 self.runtime_fields(&mut page);
                 page
@@ -904,7 +916,7 @@ impl Core {
                         .unwrap_or(2),
                 ),
                 Field::new("notify", "发现更新时通知").toggle(u.notify()),
-                Field::new("proxy", "网络代理"),
+                Field::new("proxy", "网络代理").jump(),
             ]),
             Screen::Confirm(c) => prompt(c),
             Screen::RestartSteam => confirm(

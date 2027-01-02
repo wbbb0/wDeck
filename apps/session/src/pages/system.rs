@@ -241,7 +241,7 @@ impl Core {
         use SettingsCategory::*;
         match category {
             Network => vec![
-                Setting::Wifi.field().value(
+                Setting::Wifi.field().child().value(
                     self.control
                         .snapshot
                         .wifi_name
@@ -250,14 +250,16 @@ impl Core {
                 ),
                 Setting::Bluetooth
                     .field()
+                    .child()
                     .value(Setting::Bluetooth.state_label(self.status.bluetooth)),
-                Field::new("wired", "有线连接").glyph("settings"),
-                Field::new("proxy", "网络代理").glyph("settings"),
+                Field::new("wired", "有线连接").child().glyph("settings"),
+                Field::new("proxy", "网络代理").child().glyph("settings"),
             ],
             Display | Audio => Vec::new(),
             Input => {
                 let mut input = vec![
                     Field::new("layouts", "按键布局管理")
+                        .jump()
                         .glyph("gamepad")
                         .section("手柄"),
                     Field::new("double", "双击 Home 返回上一应用").toggle(self.control.double_home),
@@ -272,6 +274,7 @@ impl Core {
             Power => {
                 let mut power = vec![
                     Field::new("battery", "电池信息")
+                        .child()
                         .value(&self.status.battery)
                         .glyph("power"),
                     Field::new(
@@ -282,6 +285,7 @@ impl Core {
                             "自动睡眠"
                         },
                     )
+                    .child()
                     .glyph("power"),
                 ];
                 if let Some(entry) = self.control.fan.entry() {
@@ -291,26 +295,32 @@ impl Core {
                     let pending = self.frontend_pending().is_some();
                     power.push(self.control.startup.field(pending));
                 }
-                power.push(Field::new("power", "电源菜单").glyph("power"));
+                power.push(Field::new("power", "电源菜单").menu().glyph("power"));
                 power
             }
             Storage => vec![
                 default_pause_field(self.pause_default()).section("后台运行"),
                 Field::new("storage", "游戏库管理")
+                    .jump()
                     .glyph("folder")
                     .section("游戏库")
                     .note("安装位置、Steam 扫描、存档目录"),
-                Field::new("hidden", "已隐藏的游戏").glyph("hidden"),
-                Field::new("save-sync", "存档同步").glyph("folder"),
-                Field::new("download-settings", "下载设置").glyph("download"),
+                Field::new("hidden", "已隐藏的游戏").jump().glyph("hidden"),
+                Field::new("save-sync", "存档同步").child().glyph("folder"),
+                Field::new("download-settings", "下载设置")
+                    .child()
+                    .glyph("download"),
             ],
             Appearance => vec![
                 Field::new("theme", "主题")
+                    .child()
                     .glyph("palette")
                     .section("外观")
                     .value(if self.theme.light { "浅色" } else { "深色" }),
                 Setting::Reduced.field().toggle(self.theme.reduced),
-                Field::new("quick_layout", "控制中心布局").glyph("quick"),
+                Field::new("quick_layout", "控制中心布局")
+                    .child()
+                    .glyph("quick"),
                 Setting::Quiet
                     .field()
                     .note("不弹出横幅，通知仍保留在侧边栏")
@@ -371,7 +381,7 @@ impl Core {
             if let Some(field) = page.fields.first_mut() {
                 field.section = "屏幕".into();
             }
-            page.push(Setting::Hud.field().section("屏幕内容"));
+            page.push(Setting::Hud.field().child().section("屏幕内容"));
         }
     }
 
@@ -379,21 +389,27 @@ impl Core {
         let root = db::library_root(&self.db, &self.paths)?;
         let mut page = Page::new("storage", "游戏库管理").fields([
             Field::new("root", "默认安装位置")
+                .jump()
                 .note(format!(
                     "{} · 只影响以后的安装，不移动已有游戏",
                     root.display()
                 ))
                 .section("安装")
                 .glyph("folder"),
-            Field::new("open_root", "打开游戏库文件夹").glyph("folder"),
+            Field::new("open_root", "打开游戏库文件夹")
+                .jump()
+                .glyph("folder"),
             Field::new("scan", "重新扫描 Steam 游戏")
                 .glyph("steam")
                 .note(self.monitor.catalog.status())
                 .off(self.monitor.catalog.busy()),
             Field::new("prefixes", "打开 Proton 前缀文件夹")
+                .jump()
                 .note(self.paths.prefixes.to_string_lossy().as_ref())
                 .glyph("folder"),
-            Field::new("legacy", "未关联的本地数据").glyph("storage"),
+            Field::new("legacy", "未关联的本地数据")
+                .child()
+                .glyph("storage"),
         ]);
         for (job, app, path) in self.patch_jobs.reviews() {
             page.push(
@@ -401,7 +417,7 @@ impl Core {
                     .note(path.display().to_string())
                     .section("待核实的补丁安装")
                     .value("核实")
-                    .action(),
+                    .child(),
             );
         }
         Ok(page)
@@ -854,8 +870,10 @@ impl Core {
             );
         }
         page.fields.extend([
-            Field::new("settings", "打开应用设置").off(!registered),
-            Field::new("audio", "声音设置").glyph("volume"),
+            Field::new("settings", "打开应用设置")
+                .jump()
+                .off(!registered),
+            Field::new("audio", "声音设置").child().glyph("volume"),
         ]);
         // The overlay can stay mounted while the underlying window changes.
         page.revision = self.focus.epoch;
@@ -1241,6 +1259,66 @@ mod tests {
                 assert!(pages.authorize(Role::Shell, rev, "mode", "dark").is_none());
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn sidebar_actor_settings_distinguish_children_shortcuts_and_quick_controls() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+        use SettingsCategory::*;
+        for (category, children, jumps) in [
+            (
+                Network,
+                &["wifi", "bluetooth", "wired", "proxy"][..],
+                &[][..],
+            ),
+            (Input, &[], &["layouts"]),
+            (Appearance, &["theme", "quick_layout"], &[]),
+            (
+                Storage,
+                &["save-sync", "download-settings"],
+                &["storage", "hidden"],
+            ),
+        ] {
+            let page = core.system_page(category)?;
+            for &key in children {
+                assert_eq!(page.field(key).unwrap().control, Control::Link, "{key}");
+            }
+            for &key in jumps {
+                assert_eq!(page.field(key).unwrap().control, Control::Jump, "{key}");
+            }
+            assert_eq!(
+                page.fields
+                    .iter()
+                    .filter(|f| f.control.navigation().is_some())
+                    .count(),
+                children.len() + jumps.len()
+            );
+        }
+        let power = core.system_page(Power)?;
+        assert_eq!(power.field("power").unwrap().control, Control::Menu);
+        for key in ["battery", "idle"] {
+            assert_eq!(power.field(key).unwrap().control, Control::Link);
+        }
+        if let Some(fan) = power.field("fan.curve") {
+            assert_eq!(fan.control, Control::Link);
+        }
+        assert!(core
+            .quick_page()
+            .fields
+            .iter()
+            .all(|f| f.control.navigation().is_none()));
+        let storage = core.storage_page()?;
+        assert_eq!(storage.field("scan").unwrap().control, Control::Action);
+        assert_eq!(storage.field("legacy").unwrap().control, Control::Link);
+        for key in ["root", "open_root", "prefixes"] {
+            assert_eq!(storage.field(key).unwrap().control, Control::Jump);
+        }
+        Ok(())
     }
 
     #[test]

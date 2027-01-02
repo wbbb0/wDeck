@@ -8,6 +8,37 @@ fn shown(core: &Core, screen: Screen) -> &Page {
     &permit.wire
 }
 
+#[test]
+fn quick_target_changes_invalidate_progress_only_updates() {
+    let list = |done, target| {
+        let mut page = Page::download_list("", ["下载中", "已完成"], 0);
+        page.push(Field::new("file.test", "file").download_with_navigation(
+            done,
+            100,
+            "同一标签",
+            target,
+        ));
+        page
+    };
+    let current = list(10, None);
+    assert!(same_list(&current, &list(20, None)));
+    for (action, expected) in [
+        (Quick::Locate, Control::Jump),
+        (Quick::Link, Control::Link),
+        (Quick::Pause, Control::Action),
+        (Quick::Restart, Control::Action),
+        (Quick::Retry, Control::Action),
+        (Quick::Resume, Control::Action),
+    ] {
+        let presentation = action.presentation();
+        assert_eq!(quick_field(presentation).control, expected);
+        assert_eq!(
+            same_list(&current, &list(20, presentation.1)),
+            expected == Control::Action
+        );
+    }
+}
+
 fn queued(core: &mut Core) -> Result<Uuid> {
     // Keep a real run permit but do not dispatch disk or HTTP work in UI tests.
     core.downloads.sleep(true);
@@ -33,7 +64,16 @@ fn queued(core: &mut Core) -> Result<Uuid> {
     assert!(core.pages.at_tool_root(DOWNLOADS));
     let list = shown(core, Screen::List);
     assert!(list.is_download_list());
+    assert_eq!(list.field("downloads.more").unwrap().control, Control::Menu);
+    assert_eq!(list.field("downloads.add").unwrap().control, Control::Link);
     let row = format!("file.{id}");
+    assert!(matches!(
+        list.field(&row).unwrap().control,
+        Control::Download {
+            quick_navigation: None,
+            ..
+        }
+    ));
     for value in ["", "menu", "quick"] {
         assert!(list.accepts(list.revision, &row, value));
     }
@@ -122,7 +162,9 @@ fn frame_actor_downloads_keep_then_pause_all_and_back_from_the_root() -> Result<
     assert_eq!(core.pages.management_task(DOWNLOADS), Some(task.as_str()));
     shown(&core, Screen::List);
     nav(&mut core, Nav::Select, "downloads.more")?;
-    shown(&core, Screen::More);
+    let more = shown(&core, Screen::More);
+    assert_eq!(more.field("settings").unwrap().control, Control::Jump);
+    assert_eq!(more.field("pause").unwrap().control, Control::Action);
     nav(&mut core, Nav::A, "pause")?;
     assert_eq!(core.downloads.count(), 0);
     assert!(core.pages.at_tool_root(DOWNLOADS));
@@ -662,8 +704,22 @@ fn frame_actor_firefox_intent_survives_back_and_failed_enqueue_until_commit() ->
         core.downloads.sleep(true);
         let key = format!("intent.{id}");
         assert_eq!(shown(core, Screen::List).cursor, key);
+        assert!(matches!(
+            shown(core, Screen::List).field(&key).unwrap().control,
+            Control::Download {
+                quick_navigation: Some(Navigation::Child),
+                ..
+            }
+        ));
         let recover = |core: &mut Core| -> Result<()> {
             press(core, Screen::List, &key, "")?;
+            assert_eq!(
+                shown(core, Screen::Intent(id))
+                    .field("recover")
+                    .unwrap()
+                    .control,
+                Control::Jump
+            );
             press(core, Screen::Intent(id), "recover", "")?;
             let add = shown(core, Screen::Add);
             assert!(!add.accepts(add.revision, "url", "http://127.0.0.1/other.zip"));

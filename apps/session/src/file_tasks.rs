@@ -598,10 +598,11 @@ impl FileTasks {
                 records.sort_unstable_by_key(|record| std::cmp::Reverse(record.updated));
                 for entry in records.iter().skip(*offset).take(8) {
                     page.push(
-                        action(
+                        Field::new(
                             format!("organize-task-{}", entry.intent.id()),
                             state_label(entry),
                         )
+                        .child()
                         .value(intent_label(&entry.intent)),
                     );
                 }
@@ -699,7 +700,7 @@ impl FileTasks {
                         page.push(action("organize-undo", "核对撤销"));
                         page.push(action("organize-forget", "放弃从记录撤销"));
                     }
-                    page.push(action("organize-history", "操作记录"));
+                    page.push(Field::new("organize-history", "操作记录").jump());
                 }
             }
             View::Retire(id) => {

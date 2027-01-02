@@ -192,7 +192,7 @@ impl View {
                     .section(section)
                     .note(format!("打开目录 · {}", loc.path.display()))
                     .glyph("folder")
-                    .action(),
+                    .jump(),
             );
             if data.conflicts.contains(sel) {
                 p.push(Field::new(format!("keep-{i}"), "保留本机进度").action());
@@ -239,7 +239,7 @@ impl View {
             .as_ref()
             .is_some_and(|b| b.roots.emulator.is_none())
         {
-            p.push(Field::new("add", "添加存档文件夹").action().glyph("folder"));
+            p.push(Field::new("add", "添加存档文件夹").child().glyph("folder"));
             p.push(Field::new("discover", "重新识别").action());
         }
         p.push(Field::new("retry", "刷新用量与位置").action());

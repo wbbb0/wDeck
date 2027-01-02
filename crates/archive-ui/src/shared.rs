@@ -142,7 +142,7 @@ impl Shared {
                     candidate.title,
                     candidate.changes.len()
                 ))
-                .action()
+                .child()
         })
     }
 

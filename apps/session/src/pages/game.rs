@@ -10,6 +10,12 @@ pub(crate) enum GameTab {
     Install,
 }
 
+enum MoveDestination {
+    Choose,
+    Import,
+    Storage,
+}
+
 impl GameTab {
     const ALL: [Self; 3] = [Self::Info, Self::Run, Self::Install];
     const LABELS: [&'static str; 3] = ["游戏信息", "运行设置", "安装管理"];
@@ -306,7 +312,7 @@ impl Core {
     }
 
     fn layout_field(&self, key: &str, id: &str, detail: bool) -> Field {
-        let mut field = Field::new(key, "输入布局").glyph("gamepad");
+        let mut field = Field::new(key, "输入布局").jump().glyph("gamepad");
         if let Ok(summary) = self.layouts.summary(&self.db, Some(id)) {
             field.value = summary.name;
             if detail {
@@ -316,7 +322,7 @@ impl Core {
         field
     }
 
-    fn patch_field_for_game(&self, record: &Record) -> Option<Field> {
+    fn patch_field_for_game(&self, record: &Record, role: Role) -> Option<Field> {
         let id = record.install.id;
         if record.steam.is_none() || record.hidden {
             return None;
@@ -335,14 +341,17 @@ impl Core {
                 "安装补丁"
             },
         )
-        .glyph("download")
-        .action();
+        .glyph("download");
         if !resume {
             if let Err(error) = self.check_patch_candidate(record) {
                 field = field.unavailable_if(true, error.to_string());
             }
         }
-        Some(field)
+        Some(if role == Role::Home {
+            field.jump()
+        } else {
+            field.child()
+        })
     }
 
     // Resolve only the selected install. Library publication never joins
@@ -367,13 +376,13 @@ impl Core {
             })
             .action(),
         );
-        menu.push(Field::new("settings", "游戏管理").glyph("settings"));
+        menu.push(Field::new("settings", "游戏管理").jump().glyph("settings"));
         menu.push(self.layout_field("profile", &game.id, false));
-        if let Some(patch) = self.patch_field_for_game(record) {
+        if let Some(patch) = self.patch_field_for_game(record, Role::Home) {
             menu.push(patch);
         }
         if prepare {
-            menu.push(Field::new("prepare", "提前准备").glyph("download").action());
+            menu.push(Field::new("prepare", "提前准备").jump().glyph("download"));
         }
         if game.state.stoppable {
             menu.push(Field::new("stop", "停止游戏").action().danger());
@@ -436,7 +445,7 @@ impl Core {
 
     fn conditional_menu_changed(&self, record: &Record, page: &Page) -> bool {
         if record.steam.is_some() {
-            return page.field("patch") != self.patch_field_for_game(record).as_ref();
+            return page.field("patch") != self.patch_field_for_game(record, Role::Home).as_ref();
         }
         record.install.runner.platform().is_some()
             && (page.field("prepare").is_some()
@@ -640,7 +649,9 @@ impl Core {
                             ""
                         }
                     });
-                let mut row = Field::new("runtime", "选择 Proton 运行器").value(status);
+                let mut row = Field::new("runtime", "选择 Proton 运行器")
+                    .child()
+                    .value(status);
                 if let Some(fingerprint) = pin {
                     row = row.note(format!(
                         "Proton 构建 {} · Runtime 构建 {}",
@@ -681,13 +692,26 @@ impl Core {
         let game = g.game(false);
         describe_catalog(p, &game, &i.details.released);
         p.push(self.monitor.playtime.field(&self.db, i.id));
-        p.push(Field::new("metadata", "编辑游戏资料").glyph("edit"));
+        p.push(Field::new("metadata", "编辑游戏资料").jump().glyph("edit"));
         if g.steam.is_none() {
             p.push(
                 Field::new("saves", "存档管理")
+                    .jump()
                     .glyph("folder")
                     .note(self.sync_description(g.install.id)),
             );
+        }
+    }
+
+    fn move_destination(&self, game: &Record) -> MoveDestination {
+        if self.workflow.relocating(&game.install.id) {
+            MoveDestination::Import
+        } else if self.transfers.blocks(game.install.id)
+            || !self.workflow.outside_library(&game.install)
+        {
+            MoveDestination::Storage
+        } else {
+            MoveDestination::Choose
         }
     }
 
@@ -713,6 +737,7 @@ impl Core {
             };
             p.push(
                 Field::new("runner", "运行器")
+                    .jump()
                     .value(platform.runner_name())
                     .note(status)
                     .off(g.hidden),
@@ -741,12 +766,13 @@ impl Core {
                 );
             }
             p.push(Field::new("steam", "打开 Steam").glyph("steam"));
-            if let Some(patch) = self.patch_field_for_game(g) {
+            if let Some(patch) = self.patch_field_for_game(g, GAME) {
                 p.push(patch);
             }
         }
         p.push(
             Field::new("folder", "游戏目录")
+                .jump()
                 .note(i.root.to_string_lossy().as_ref())
                 .glyph("folder")
                 .off(!g.available || (g.steam.is_some() && !self.monitor.catalog.ready(g))),
@@ -759,25 +785,25 @@ impl Core {
             );
         }
         if g.steam.is_none() && !g.hidden {
-            p.push(Field::new("repair-entry", "更换启动程序").action());
-            p.push(Field::new("repair-relocate", "重新定位游戏目录").action());
-            p.push(
-                Field::new(
-                    "library-transfer",
-                    if self.transfers.blocks(g.install.id)
-                        || self.workflow.relocating(&g.install.id)
-                    {
-                        "继续移动游戏"
-                    } else {
-                        "移动游戏"
-                    },
-                )
-                .action(),
-            );
+            p.push(Field::new("repair-entry", "更换启动程序").child());
+            p.push(Field::new("repair-relocate", "重新定位游戏目录").child());
+            let destination = self.move_destination(g);
+            let label =
+                if matches!(destination, MoveDestination::Import) || self.transfers.blocks(i.id) {
+                    "继续移动游戏"
+                } else {
+                    "移动游戏"
+                };
+            let field = Field::new("library-transfer", label);
+            p.push(match destination {
+                MoveDestination::Choose => field.menu(),
+                MoveDestination::Import | MoveDestination::Storage => field.jump(),
+            });
         }
         if i.runner == Runner::Proton {
             p.push(
                 Field::new("prefix", "独立前缀")
+                    .jump()
                     .note(self.paths.prefixes.join(g.id()).to_string_lossy().as_ref())
                     .glyph("folder"),
             );
@@ -796,9 +822,12 @@ impl Core {
             .style(Style::Dialog)
             .fields([
                 Field::new("move-default", "默认游戏库")
+                    .jump()
                     .note(self.workflow.root().to_string_lossy())
                     .glyph("folder"),
-                Field::new("move-other", "选择其他卷上的游戏库").glyph("storage"),
+                Field::new("move-other", "选择其他卷上的游戏库")
+                    .jump()
+                    .glyph("storage"),
             ])
     }
 
@@ -841,7 +870,7 @@ impl Core {
         }
         if key == "patch" {
             if self
-                .patch_field_for_game(&g)
+                .patch_field_for_game(&g, role)
                 .is_none_or(|field| !field.checked(""))
             {
                 return self.render_page(role);
@@ -875,13 +904,11 @@ impl Core {
             return Ok(());
         }
         if key == "library-transfer" {
-            if self.workflow.relocating(&g.install.id) {
-                return self.game_action(id, GameAction::Relocate);
-            }
-            if self.transfers.blocks(g.install.id) || !self.workflow.outside_library(&g.install) {
-                return self.begin_transfer(g.install.id);
-            }
-            return self.push(role, View::MoveGame(id.into()));
+            return match self.move_destination(&g) {
+                MoveDestination::Import => self.game_action(id, GameAction::Relocate),
+                MoveDestination::Storage => self.begin_transfer(g.install.id),
+                MoveDestination::Choose => self.push(role, View::MoveGame(id.into())),
+            };
         }
         if self.transfers.blocks(g.install.id) && key != "back" {
             self.inform("请先完成此游戏的跨盘迁移");
@@ -1129,6 +1156,10 @@ mod tests {
             ["favorite", "settings", "profile"]
         );
         assert!(!menu.field("profile").unwrap().value.is_empty());
+        assert_eq!(menu.field("favorite").unwrap().control, Control::Action);
+        for key in ["settings", "profile"] {
+            assert_eq!(menu.field(key).unwrap().control, Control::Jump);
+        }
         core.field(Role::Home, menu.revision, "settings", String::new())?;
         let task = present_actor(&mut core, GAME)?;
         let press = |core: &mut Core, key: &str| -> Result<()> {
@@ -1154,7 +1185,9 @@ mod tests {
         let root = entry(&core);
         press(&mut core, "tab-prev")?;
         let info = core.game_permit_for_test();
-        assert!(info.field("saves").is_some() && info.field("metadata").is_some());
+        for key in ["saves", "metadata"] {
+            assert_eq!(info.field(key).unwrap().control, Control::Jump);
+        }
         assert!(!core.game_editor_allowed(revision, "args"));
         core.field(GAME, revision, "args", "stale".into())?;
         assert!(core.game(&id)?.options.args.is_empty());
@@ -1166,6 +1199,12 @@ mod tests {
             install.field("repair-entry").is_some() && install.field("library-transfer").is_some()
         );
         assert!(install.field("patch").is_none() && install.field("saves").is_none());
+        assert_eq!(install.field("folder").unwrap().control, Control::Jump);
+        assert_eq!(
+            install.field("repair-entry").unwrap().control,
+            Control::Link
+        );
+        assert_eq!(install.field("hide").unwrap().control, Control::Action);
         let mut emu = game.clone();
         emu.install.runner = Runner::Emulated(wdeck_protocol::PlatformId::Switch2);
         let emulated = core.game_page(&emu, GameTab::Run);

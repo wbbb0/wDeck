@@ -141,6 +141,7 @@ impl Core {
         };
         page.push(
             Field::new("updates.games", "Proton 兼容性")
+                .child()
                 .section("运行环境")
                 .value(format!("{count} 项"))
                 .note(note),
@@ -244,8 +245,8 @@ impl Core {
                 p.push(Field::new(k, label).value(value).readonly());
             }
         }
-        p.push(Field::new("storage", "游戏库管理").glyph("storage"));
-        p.push(Field::new("display", "显示").glyph("sun"));
+        p.push(Field::new("storage", "游戏库管理").jump().glyph("storage"));
+        p.push(Field::new("display", "显示").jump().glyph("sun"));
         p
     }
     pub(super) fn runtime_list(&self, n: usize) -> Page {
@@ -263,6 +264,7 @@ impl Core {
             let label = g.options.runtime.as_ref().map(version).unwrap_or_default();
             page.push(
                 Field::new(format!("runtime:{}", g.id()), &g.install.name)
+                    .jump()
                     .note(label)
                     .unavailable_if(
                         target.is_none() && !wdeck_launcher::gamescope_x86(),

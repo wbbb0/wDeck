@@ -273,7 +273,10 @@ impl Layouts {
         let selected = self.game_choices(db, &mut model, current.as_deref())?;
         let Some(effective) = selected.and_then(|_| self.summary(db, Some(owner)).ok()) else {
             model.page.error = "当前配置在此会话不可用，请重新选择关联布局。".into();
-            model.button("layout.library", "预设库", Action::Open(View::Library));
+            model.add(
+                Field::new("layout.library", "预设库").jump(),
+                Action::Open(View::Library),
+            );
             return Ok(model);
         };
         let xbox = effective.mode == OutputMode::MappedXbox;
@@ -285,17 +288,16 @@ impl Layouts {
             Field::new("layout.effective", "游戏内映射")
                 .value(effective.name)
                 .note(effective.detail)
-                .action(),
+                .child(),
             Action::Open(View::Effective),
         );
-        model.button(
-            "layout.owner_edit",
-            "编辑游戏覆盖",
+        model.add(
+            Field::new("layout.owner_edit", "编辑游戏覆盖").child(),
             Action::Edit(EditTarget::Owner(owner.to_owned())),
         );
         model.add(
             Field::new("layout.temporary_edit", "编辑本次覆盖")
-                .action()
+                .child()
                 .off(xbox && run.is_none())
                 .note(if xbox && run.is_none() {
                     "游戏的独立手柄就绪后可用"
@@ -316,10 +318,12 @@ impl Layouts {
                 Action::ClearTemporary,
             );
         }
-        model.button("layout.library", "预设库", Action::Open(View::Library));
-        model.button(
-            "layout.devices",
-            "按键测试与校准",
+        model.add(
+            Field::new("layout.library", "预设库").jump(),
+            Action::Open(View::Library),
+        );
+        model.add(
+            Field::new("layout.devices", "按键测试与校准").child(),
             Action::Open(View::Devices),
         );
         Ok(model)
@@ -448,7 +452,7 @@ impl Layouts {
                     device.buttons.len(),
                     device.axes.len()
                 ))
-                .action(),
+                .child(),
                 Action::Observe(device.id),
             );
         }
@@ -508,7 +512,7 @@ impl Layouts {
                 Field::new(format!("layout.test.axis.{axis:?}"), axis_name(axis))
                     .value(value)
                     .note("校准原始范围")
-                    .action(),
+                    .child(),
                 Action::Calibration(axis),
             );
         }

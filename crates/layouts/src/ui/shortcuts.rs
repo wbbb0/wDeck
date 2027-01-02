@@ -271,7 +271,7 @@ pub(super) fn application_target(
                 ""
             },
         )
-        .action();
+        .child();
     field.inline = true;
     model.add(field, Action::PickApplication(source));
 }

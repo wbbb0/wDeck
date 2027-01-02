@@ -164,7 +164,7 @@ impl Layouts {
                     self.instruction_title(&row.binding),
                 )
                 .value(arrows(&row.sequence))
-                .action(),
+                .child(),
                 Action::Open(View::Instruction(entry)),
             );
         }
@@ -178,7 +178,8 @@ impl Layouts {
         }
         model.add(
             Field::new("layout.directions.add", "新增指令")
-                .confirm(Emphasis::Primary)
+                .child()
+                .footer(Nav::Y, Emphasis::Primary)
                 .off(rows.len() >= LIMIT),
             Action::Open(View::Instruction(Instruction::default())),
         );
@@ -222,7 +223,7 @@ impl Layouts {
         model.add(
             Field::new("layout.instruction.target", "操作")
                 .value(name)
-                .action(),
+                .child(),
             Action::Open(View::DirectionTarget(entry.clone())),
         );
         for (index, (button, glyph)) in ARROWS.into_iter().enumerate() {

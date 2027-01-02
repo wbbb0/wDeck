@@ -64,8 +64,9 @@ impl DevicePage {
         if network.kind == Kind::Saved {
             network.active.clear();
         }
-        let mut field =
-            Field::new(format!("device.wifi.proxy.{}", network.uuid), "代理").glyph("settings");
+        let mut field = Field::new(format!("device.wifi.proxy.{}", network.uuid), "代理")
+            .jump()
+            .glyph("settings");
         if network.kind == Kind::Temporary {
             field.detail = "仅本次连接".into();
         } else if multiple {
@@ -1005,6 +1006,14 @@ mod tests {
         assert_eq!(menu.style, Style::Menu);
         assert!(menu.accepts(menu.revision, "device.wifi.forget.a", ""));
         assert!(menu.accepts(menu.revision, "device.wifi.saved.c", ""));
+        assert_eq!(
+            menu.field("device.wifi.saved.c").unwrap().control,
+            Control::Action
+        );
+        assert_eq!(
+            menu.field("device.wifi.proxy.c").unwrap().control,
+            Control::Jump
+        );
         assert!(!menu.accepts(menu.revision, "device.wifi.saved.a", ""));
         assert!(!menu.accepts(menu.revision, "device.wifi.forget.b", ""));
         let Action::Join {

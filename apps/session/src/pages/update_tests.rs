@@ -93,6 +93,15 @@ fn frontend_actor_bridge_projections() -> Result<()> {
     assert_eq!(hub.fields[0].key, "frontend.install");
     assert!(!serde_json::to_string(&hub)?.contains(target));
     let install = core.update_page(&Screen::Frontend);
+    assert_eq!(hub.field("frontend.notes").unwrap().control, Control::Jump);
+    assert_eq!(
+        install.field("frontend.notes").unwrap().control,
+        Control::Link
+    );
+    assert_eq!(
+        install.field("frontend.install").unwrap().control,
+        Control::Action
+    );
     let available = core.update_page(&Screen::FrontendAdvanced);
     assert_eq!(
         available.field("frontend.target.serial").unwrap().value,
@@ -160,6 +169,13 @@ fn frontend_actor_bridge_projections() -> Result<()> {
     core.refresh_shortcut_warning()?;
     let components = core.update_page(&Screen::Components);
     assert!(components.note.contains("稍后"));
+    for key in ["component.proxy", "component.steam"] {
+        assert_eq!(components.field(key).unwrap().control, Control::Jump);
+    }
+    assert_eq!(
+        components.field("component.plasma").unwrap().control,
+        Control::Action
+    );
     assert_eq!(
         components.field("component.plasma").unwrap().value,
         "缺少文件"
@@ -510,6 +526,7 @@ fn ally_update_center_shortcuts_keep_the_source_and_do_not_lend_its_grant() -> R
         present_updates(&mut core)?;
         core.push(UPDATES, source.clone())?;
         let revision = page(&core).revision;
+        assert_eq!(page(&core).field(key).unwrap().control, Control::Jump);
         press(&mut core, key)?;
         assert_eq!(core.waiting.as_ref().map(|pending| pending.0), Some(target));
         assert_eq!(core.pages.view(UPDATES), Some(source));

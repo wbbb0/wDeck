@@ -167,7 +167,7 @@ pub(super) fn label(n: &Network) -> String {
 }
 
 pub(super) fn network_field(settings: &Settings, n: &Network, key: impl Into<String>) -> Field {
-    let mut field = Field::new(key, label(n)).glyph("settings");
+    let mut field = Field::new(key, label(n)).menu().glyph("settings");
     if n.kind == Kind::Temporary {
         field.detail = "仅本次连接".into();
         if !settings.temporary_supported() {
@@ -211,7 +211,7 @@ pub(super) fn choices(settings: &Settings, n: &Network) -> Page {
         }
         page.push(choice(key, &profile.name, selected).note(profile.endpoint.label()));
     }
-    page.push(Field::new("add", "添加代理").action().glyph("add"));
+    page.push(Field::new("add", "添加代理").child().glyph("add"));
     page
 }
 

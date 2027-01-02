@@ -1287,6 +1287,11 @@ class Journal:
         except (Exception, SystemExit):
             return True
 
+    def maintenance_candidate(self, item):
+        # The protected service can still reject this candidate. An earlier
+        # release already fails the local signed manifest high-water mark.
+        return item["serial"] >= self.data["high"]
+
     def maintenance(self, record):
         # Older installers did not retain the signed bundle. The current
         # verified layout can still identify optional groups for the UI.
@@ -1309,6 +1314,9 @@ class Journal:
             inventory = system_inventory()
             advice = service_advice(groups, inventory, inventory is None and system_registration_present())
             if advice:
+                if not self.maintenance_candidate(item):
+                    advice = {group: "review" if hint in ("update", "setup") else hint
+                              for group, hint in advice.items()}
                 advice["desktop_kit"] = bool(record and record["release"] == item
                                              and desktop_kit(record, self.trust["key"]))
             return advice
@@ -1531,9 +1539,10 @@ class Journal:
         require(self.selection_link()[0] == item["tag"] and self.state() == self.data
                 and decode(read_regular(self.config, 8192, private=True)) == self.trust, "changed")
         self.finish()
-        record = self.material_record()
-        if not combined and op != "rollback" and record is not None and record["release"] == item:
-            remove_owned_tree(self.materials, {"record.json", "release.json", "release.sig", "bundle"})
+        if not combined and op != "rollback":
+            record = self.material_record()
+            if record is not None and record["release"] == item:
+                remove_owned_tree(self.materials, {"record.json", "release.json", "release.sig", "bundle"})
         self.report()
 
 

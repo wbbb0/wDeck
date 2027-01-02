@@ -333,6 +333,21 @@ class Frontend(unittest.TestCase):
                 self.assertEqual(restored, dict(json.loads(before), pending=None))
                 self.assertEqual(sha(self.database), self.initial)
 
+    def test_damaged_optional_materials_do_not_mask_a_completed_rollback(self):
+        self.call("install", self.call("check")["install"])
+        current = self.releases / self.new.name
+        self.call("activate", running=current)
+        originals = self.base / "update-materials"
+        originals.mkdir(mode=0o700)
+        damaged = originals / "record.json"
+        damaged.write_bytes(b"invalid")
+        damaged.chmod(0o600)
+        offer = self.call(running=current)
+        result = self.call("rollback", offer["rollback"], running=current)
+        self.assertEqual(result["selected"], self.old.name)
+        self.assertEqual(self.current.resolve(), self.old)
+        self.assertEqual(damaged.read_bytes(), b"invalid")
+
     def test_offline_recovery_can_withdraw_a_failed_rollback_without_executing_it(self):
         self.call("install", self.call("check")["install"])
         current = self.releases / self.new.name

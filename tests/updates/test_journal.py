@@ -62,7 +62,7 @@ class Journal(unittest.TestCase):
         state = journal.data
         item = state["current"]
         name = API["INSTALL"]["LAYOUT"]
-        layout = API["encode"]({"components": [{"id": "power"}]})
+        layout = API["encode"]({"components": [{"id": "power", "digest": "b" * 64}]})
         checksums = (API["digest"](layout) + "  " + name + "\n").encode()
         item["tree"] = API["digest"](checksums)
         state.update(active=item, prepared=item)
@@ -70,6 +70,11 @@ class Journal(unittest.TestCase):
         with patch.dict(journal.report.__globals__, read_regular=lambda path, _: files[path.name]):
             self.assertIsNone(journal.installable_prepared())
             self.assertEqual(journal.maintenance(None), {"power": "repair", "desktop_kit": False})
+            self.compatible()
+            state["high"] = item["serial"] + 1
+            self.assertEqual(journal.maintenance(None)["power"], "review")
+            self.inventory["components"]["power"].update(status="missing")
+            self.assertEqual(journal.maintenance(None)["power"], "repair")
             files[name] += b" "
             self.assertIsNone(journal.maintenance(None))
         other = dict(item, tag="test-other")

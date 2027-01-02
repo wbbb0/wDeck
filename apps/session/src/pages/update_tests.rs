@@ -420,7 +420,14 @@ fn pending_armada() -> wdeck_device::armada::Local {
         rollback: false,
         channels: vec!["stable".into()],
         repository: "fixture".into(),
-        helper: true,
+        helper: wdeck_device::armada::Service {
+            registration: wdeck_device::armada::Registration::Enabled,
+            health: wdeck_device::armada::Health::Ready,
+            desktop_available: false,
+        },
+        checksum: "ostree-A".into(),
+        pending_checksum: Some("ostree-B".into()),
+        boot_id: Some("boot".into()),
     }
 }
 
@@ -837,6 +844,7 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     }
     core.updater.job = Some(Job {
         id: "fixture".into(),
+        target: "boot-B".into(),
         action: "install".into(),
         state: "running".into(),
         progress: Some(72),
@@ -844,7 +852,7 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     });
     core.render_page(UPDATES)?;
     let meter = page(&core).field("armada.progress").unwrap();
-    assert_eq!(meter.label, "正在下载并安装");
+    assert_eq!(meter.label, "外部系统更新");
     assert_eq!(meter.value, "72%");
     assert!(page(&core).field("armada.reboot").is_none());
     let work = core.updater.work_card().unwrap();
@@ -881,7 +889,16 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     core.updater.system.local = Some(pending.clone());
     core.render_page(UPDATES)?;
     assert!(page(&core).field("armada.progress").is_none());
+    core.updater.reboot_check.fixture = core.updater.system.local.clone();
     press(&mut core, "armada.reboot")?;
+    press(&mut core, "cancel")?;
+    core.power_tick()?;
+    assert_eq!(page(&core).id, "updates");
+    assert!(core.control.power_exit.is_none());
+    core.updater.reboot_check.fixture = core.updater.system.local.clone();
+    press(&mut core, "armada.reboot")?;
+    assert!(page(&core).field("yes").is_none());
+    core.power_tick()?;
     let reboot = View::Updates(Screen::Reboot(updater::Reboot::Armada(Box::new(pending))));
     let stale = page(&core).revision;
     assert!(core.pages.tool_top(UPDATES, &reopened, &reboot));
@@ -909,7 +926,10 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
         page(&core).field("armada.reboot").unwrap().detail,
         "重启后使用 版本 C"
     );
+    core.updater.reboot_check.fixture = core.updater.system.local.clone();
     press(&mut core, "armada.reboot")?;
+    assert!(page(&core).field("yes").is_none());
+    core.power_tick()?;
     // Losing the original deployment during the asynchronous preflight
     // revokes it even if the Updates app stays focused.
     let (sender, requests) = crossbeam_channel::unbounded();
@@ -918,6 +938,7 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     core.managed = true;
     core.monitor.sequence = 1;
     press(&mut core, "yes")?;
+    core.power_tick()?;
     let run::Start::SwitchProbe {
         permit: Some(permit),
         ..
@@ -931,12 +952,53 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     assert!(!permit.current() && core.control.power_exit.is_none() && system.is_empty());
     assert!(page(&core).field("yes").is_none());
     press(&mut core, "cancel")?;
+    core.updater.reboot_check.fixture = core.updater.system.local.clone();
     press(&mut core, "armada.reboot")?;
+    assert!(page(&core).field("yes").is_none());
+    core.power_tick()?;
     press(&mut core, "yes")?;
+    core.power_tick()?;
     assert_eq!(page(&core).id, "power.wait");
     press(&mut core, "cancel")?;
     assert!(core.control.power_exit.is_none() && system.is_empty());
     assert_eq!(page(&core).id, "updates");
+    let _cancelled = requests.try_recv()?;
+    // Keep the in-memory version label unchanged and change the actual
+    // checksum/digest returned by the isolated deployment reader.
+    for phase in 0..3 {
+        core.updater.reboot_check.fixture = core.updater.system.local.clone();
+        let mut changed = core.updater.system.local.clone().unwrap();
+        changed.pending_digest = Some(format!("replacement-{phase}"));
+        let old = changed.pending.clone();
+        if phase == 0 {
+            core.updater.reboot_check.fixture = Some(changed.clone());
+        }
+        press(&mut core, "armada.reboot")?;
+        core.power_tick()?;
+        if phase > 0 {
+            if phase == 1 {
+                core.updater.reboot_check.fixture = Some(changed.clone());
+            }
+            press(&mut core, "yes")?;
+            assert!(requests.is_empty());
+            core.power_tick()?;
+        }
+        if phase == 2 {
+            let run::Start::SwitchProbe { reply, .. } = requests.try_recv()? else {
+                anyhow::bail!("missing final preflight")
+            };
+            core.updater.reboot_check.fixture = Some(changed.clone());
+            reply.send(Ok(()))?;
+            core.power_tick()?;
+            assert!(system.is_empty());
+            core.power_tick()?;
+        }
+        assert!(core.control.power_exit.is_none() && system.is_empty() && requests.is_empty());
+        assert_eq!(core.updater.system.local.as_ref().unwrap().pending, old);
+        assert_eq!(core.updater.system.local.as_ref(), Some(&changed));
+        assert!(page(&core).field("yes").is_none());
+        press(&mut core, "cancel")?;
+    }
     Ok(())
 }
 
@@ -1050,7 +1112,10 @@ fn frontend_actor_bridge() -> Result<()> {
     } else {
         assert!(page(&core).field("frontend.switch").unwrap().disabled);
     }
+    core.updater.reboot_check.fixture = core.updater.system.local.clone();
     press(&mut core, "armada.reboot")?;
+    assert!(page(&core).field("yes").is_none());
+    core.power_tick()?;
     let stale_reboot = page(&core).revision;
     core.updater.expected_deployment_fixture(Some("boot-C"));
     core.field(UPDATES, stale_reboot, "yes", String::new())?;

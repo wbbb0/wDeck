@@ -1,7 +1,7 @@
 //! Submit a short request. The root-owned service outlives both the submitting
 //! process and the UI. A timeout never means that the service stopped.
 use super::{command, digest, hex, tag, Candidate, Local, Route, OFFICIAL};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
@@ -11,9 +11,8 @@ use std::{
     time::Duration,
 };
 
-const HELPER: &str = "/usr/local/libexec/wdeck-update";
+pub(super) const HELPER: &str = "/usr/local/libexec/wdeck-update";
 const STATE: &str = "/run/wdeck-update";
-const UNCONFIRMED: &str = "未能确认更新请求，请刷新状态后再试";
 const INVALID_JOB: &str = "无法确认系统更新任务状态";
 const CHANGED: &str = "系统状态或更新目标已变化，请重新检查";
 
@@ -28,6 +27,7 @@ pub enum Action {
 pub struct Job {
     pub id: String,
     pub action: String,
+    pub target: String,
     pub state: String,
     pub progress: Option<u8>,
     pub error: Option<String>,
@@ -37,12 +37,53 @@ fn trusted(meta: &fs::Metadata) -> bool {
     meta.uid() == 0 && meta.mode() & 0o022 == 0
 }
 
-pub(super) fn installed() -> bool {
-    fs::symlink_metadata(HELPER).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0 && trusted(&m))
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub struct Operation {
+    pub id: String,
+    pub action: String,
+    pub target: String,
+}
+
+fn valid_target(action: &str, target: &str) -> bool {
+    match action {
+        "install" => digest(target),
+        "rollback" => hex(target, 64),
+        "channel" => tag(target).is_some(),
+        _ => false,
+    }
+}
+
+impl Operation {
+    pub fn new(id: String, local: &Local, action: &Action) -> Result<Self, String> {
+        let (name, data) = request(local, action, &Route::default())?;
+        let field = match action {
+            Action::Install(_) => "target",
+            Action::Rollback => "checksum",
+            Action::Channel(_) => "value",
+        };
+        let target = data[field].as_str().ok_or(CHANGED)?.to_owned();
+        let result = Self {
+            id,
+            action: name.into(),
+            target,
+        };
+        if !result.valid() {
+            return Err(CHANGED.into());
+        }
+        Ok(result)
+    }
+
+    pub fn valid(&self) -> bool {
+        hex(&self.id, 32) && valid_target(&self.action, &self.target)
+    }
+
+    pub fn matches(&self, job: &Job) -> bool {
+        self.id == job.id && self.action == job.action && self.target == job.target
+    }
 }
 
 fn request(local: &Local, action: &Action, route: &Route) -> Result<(&'static str, Value), String> {
-    if !local.helper {
+    if !local.helper.ready() {
         return Err("未安装 Armada 系统更新服务".into());
     }
     if local.pending.is_some() || local.rollback {
@@ -100,6 +141,7 @@ fn request(local: &Local, action: &Action, route: &Route) -> Result<(&'static st
 
 fn reason(code: &str) -> &'static str {
     match code {
+        "limit" => "本次启动的更新记录已满",
         "busy" => "系统更新正在进行，请稍后再试",
         "changed" => CHANGED,
         "power" => "请接入电源，并确保电量至少为 30%",
@@ -113,41 +155,74 @@ fn reason(code: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum Receipt {
+    Accepted,
+    Unconfirmed,
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Acknowledgement {
     accepted: Option<bool>,
     id: Option<String>,
+    action: Option<String>,
+    target: Option<String>,
     error: Option<String>,
 }
 
-fn receipt(raw: &[u8]) -> Result<String, String> {
-    let ack: Acknowledgement = serde_json::from_slice(raw).map_err(|_| UNCONFIRMED)?;
+fn receipt(raw: &[u8], expected: &Operation) -> Result<Receipt, String> {
+    let Ok(ack) = serde_json::from_slice::<Acknowledgement>(raw) else {
+        return Ok(Receipt::Unconfirmed);
+    };
     if let Some(code) = ack.error {
-        return Err(reason(&code).into());
+        if ack.accepted.is_none()
+            && ack.id.is_none()
+            && ack.action.is_none()
+            && ack.target.is_none()
+            && matches!(
+                code.as_str(),
+                "invalid" | "denied" | "busy" | "power" | "unsupported" | "failed" | "limit"
+            )
+        {
+            return Err(reason(&code).into());
+        }
+    } else if ack.accepted == Some(true)
+        && ack.id.as_ref() == Some(&expected.id)
+        && ack.action.as_ref() == Some(&expected.action)
+        && ack.target.as_ref() == Some(&expected.target)
+    {
+        return Ok(Receipt::Accepted);
     }
-    ack.id
-        .filter(|id| ack.accepted == Some(true) && hex(id, 32))
-        .ok_or_else(|| UNCONFIRMED.into())
+    Ok(Receipt::Unconfirmed)
 }
 
-/// Only the request handoff has a timeout. The helper rechecks the local
-/// deployment, selected target, power and storage before starting work.
-pub fn submit(local: &Local, action: &Action, route: &Route) -> Result<String, String> {
+/// Errors mean no handoff. Timeout, transport failure or an unrecognized
+/// response always leave the durable operation pending reconciliation.
+pub fn submit(
+    local: &Local,
+    action: &Action,
+    route: &Route,
+    expected: &Operation,
+) -> Result<Receipt, String> {
     if command::ally_platform() {
         return Err("Armada 系统更新服务不适用于当前平台".into());
     }
-    let (operation, data) = request(local, action, route)?;
-    if !installed() {
-        return Err("Armada 系统更新服务不可用".into());
+    if Operation::new(expected.id.clone(), local, action)? != *expected {
+        return Err(CHANGED.into());
     }
+    let (operation, mut data) = request(local, action, route)?;
+    data["id"] = json!(expected.id);
     let cmd = command::command("pkexec", &["--disable-internal-agent", HELPER, operation]);
-    let raw =
-        command::run_command(cmd, Some(data), Duration::from_secs(25)).map_err(|_| UNCONFIRMED)?;
-    receipt(&raw)
+    match command::run_command(cmd, Some(data), Duration::from_secs(25)) {
+        Ok(raw) => receipt(&raw, expected),
+        Err(_) => Ok(Receipt::Unconfirmed),
+    }
 }
 
 #[derive(Deserialize)]
 struct Status {
+    target: Option<String>,
     id: String,
     action: String,
     state: String,
@@ -159,6 +234,10 @@ fn parse_job(raw: &[u8]) -> Result<Job, String> {
     let status: Status = serde_json::from_slice(raw).map_err(|_| INVALID_JOB)?;
     if !hex(&status.id, 32)
         || !matches!(status.action.as_str(), "channel" | "install" | "rollback")
+        || status
+            .target
+            .as_ref()
+            .is_some_and(|t| !valid_target(&status.action, t))
         || !matches!(status.state.as_str(), "running" | "done" | "failed")
         || status.progress.is_some_and(|n| n > 100)
         || (status.state != "failed" && status.error.is_some())
@@ -170,13 +249,15 @@ fn parse_job(raw: &[u8]) -> Result<Job, String> {
     Ok(Job {
         id: status.id,
         action: status.action,
+        // Old status files may guard a running worker but never identify our operation.
+        target: status.target.unwrap_or_default(),
         state: status.state,
         progress: status.progress,
         error,
     })
 }
 
-fn read_job(directory: &Path) -> Result<Option<Job>, String> {
+fn read_job(directory: &Path, name: &str) -> Result<Option<Job>, String> {
     let meta = match fs::symlink_metadata(directory) {
         Ok(m) if m.is_dir() && trusted(&m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -185,7 +266,7 @@ fn read_job(directory: &Path) -> Result<Option<Job>, String> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(directory.join("status.json"))
+        .open(directory.join(name))
     {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -193,7 +274,12 @@ fn read_job(directory: &Path) -> Result<Option<Job>, String> {
     };
     let info = file.metadata().map_err(|_| INVALID_JOB)?;
     const LIMIT: u64 = 4096;
-    if !trusted(&info) || info.dev() != meta.dev() || !info.is_file() || info.len() > LIMIT {
+    if info.nlink() != 1
+        || !trusted(&info)
+        || info.dev() != meta.dev()
+        || !info.is_file()
+        || info.len() > LIMIT
+    {
         return Err(INVALID_JOB.into());
     }
     let mut raw = Vec::with_capacity(info.len() as usize);
@@ -208,16 +294,120 @@ fn read_job(directory: &Path) -> Result<Option<Job>, String> {
 
 /// No helper or no operation since boot is a normal empty state.
 pub fn job() -> Result<Option<Job>, String> {
-    read_job(Path::new(STATE))
+    read_job(Path::new(STATE), "status.json")
+}
+
+/// A newer operation can replace status.json before the session returns.
+pub fn terminal(expected: &Operation) -> Result<Option<Job>, String> {
+    if !expected.valid() {
+        return Err(INVALID_JOB.into());
+    }
+    let value = read_job(Path::new(STATE), &format!("{}.json", expected.id))?;
+    if value
+        .as_ref()
+        .is_some_and(|j| !expected.matches(j) || j.state == "running")
+    {
+        return Err(INVALID_JOB.into());
+    }
+    Ok(value)
 }
 
 fn active_state(value: &[u8]) -> Result<bool, String> {
-    match value.trim_ascii() {
-        b"inactive" | b"failed" => Ok(false),
-        b"active" | b"activating" | b"deactivating" | b"reloading" | b"refreshing"
-        | b"maintenance" => Ok(true),
+    let text = std::str::from_utf8(value).map_err(|_| INVALID_JOB)?;
+    let field = |name: &str| {
+        let mut matches = text.lines().filter_map(|line| line.strip_prefix(name));
+        let result = matches.next().ok_or(INVALID_JOB)?;
+        if matches.next().is_some() {
+            return Err(INVALID_JOB);
+        }
+        Ok(result)
+    };
+    let state = field("ActiveState=")?;
+    match state {
+        "active" | "activating" | "deactivating" | "reloading" | "refreshing" | "maintenance" => {
+            Ok(true)
+        }
+        "inactive" | "failed" => Ok(!(matches!(
+            (state, field("SubState=")?),
+            ("inactive", "dead") | ("failed", "failed")
+        ) && matches!(field("Job=")?, "" | "0")
+            && field("ControlPID=")? == "0"
+            && field("MainPID=")? == "0")),
         _ => Err(INVALID_JOB.into()),
     }
+}
+
+/// The root-only request precedes both unit activation and the first receipt.
+/// Never read its contents, which include network settings.
+pub fn handoff_pending() -> Result<bool, String> {
+    let dir = Path::new(STATE);
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && trusted(&m) => (),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        _ => return Err(INVALID_JOB.into()),
+    }
+    match fs::symlink_metadata(dir.join("request")) {
+        Ok(m) if m.is_file() && trusted(&m) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        _ => Err(INVALID_JOB.into()),
+    }
+}
+
+// pkexec disables its own agent but can still consult an external one.
+// Check the same subject and program without allowing user interaction.
+fn already_authorized() -> bool {
+    let Ok(stat) = fs::read_to_string("/proc/self/stat") else {
+        return false;
+    };
+    let Some(start) = stat
+        .rsplit_once(')')
+        .and_then(|(_, tail)| tail.split_whitespace().nth(19))
+        .and_then(|word| word.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    // SAFETY: getuid has no preconditions or output pointers.
+    let uid = unsafe { libc::getuid() };
+    let subject = format!("{},{start},{uid}", std::process::id());
+    command::run(
+        "pkcheck",
+        &[
+            "--process",
+            &subject,
+            "--action-id",
+            "org.freedesktop.policykit.exec",
+            "--detail",
+            "program",
+            HELPER,
+        ],
+        Duration::from_secs(3),
+    )
+    .is_ok()
+}
+
+/// Only settle our own expired, unclaimed handoff. The helper takes its
+/// exclusion lock and checks the owner, ID and monotonic deadline. No job
+/// start is possible. The caller always rereads the independent receipt.
+pub fn reconcile(operation: &Operation, boot: &str) {
+    if command::ally_platform()
+        || !operation.valid()
+        || super::boot_id().as_deref() != Some(boot)
+        || handoff_pending() != Ok(true)
+        || worker_active() != Ok(false)
+        || !super::service().ready()
+        || !already_authorized()
+    {
+        return;
+    }
+    let command = command::command(
+        "pkexec",
+        &["--disable-internal-agent", HELPER, "--reconcile"],
+    );
+    let _ = command::run_command(
+        command,
+        Some(json!({"id":operation.id})),
+        Duration::from_secs(25),
+    );
 }
 
 /// Reconcile a missing or stale receipt. A stopped unit alone cannot
@@ -229,8 +419,8 @@ pub fn worker_active() -> Result<bool, String> {
             "--system",
             "show",
             "wdeck-armada-update.service",
-            "--property=ActiveState",
-            "--value",
+            "--all",
+            "--property=ActiveState,SubState,Job,ControlPID,MainPID",
         ],
         Duration::from_secs(3),
     )
@@ -254,7 +444,14 @@ mod tests {
             rollback: false,
             channels: vec!["beta".into(), "preview".into()],
             repository: OFFICIAL[0].into(),
-            helper: true,
+            helper: super::super::Service {
+                registration: super::super::Registration::Enabled,
+                health: super::super::Health::Ready,
+                desktop_available: false,
+            },
+            checksum: "a".repeat(64),
+            boot_id: Some("1".repeat(32)),
+            pending_checksum: None,
         }
     }
 
@@ -296,11 +493,20 @@ mod tests {
     #[test]
     fn only_bounded_job_values_are_published_and_unknown_errors_are_redacted() {
         let id = "f".repeat(32);
-        assert_eq!(
-            receipt(json!({"accepted":true,"id":id}).to_string().as_bytes()).unwrap(),
-            id
-        );
-        assert!(receipt(br#"{"accepted":true,"id":"bad"}"#).is_err());
+        let op = Operation::new(id.clone(), &local(), &Action::Rollback).unwrap();
+        let accepted = json!({"accepted":true,"id":id,"action":"rollback","target":op.target});
+        let parse_ack = |raw: Value| receipt(raw.to_string().as_bytes(), &op);
+        assert_eq!(parse_ack(accepted.clone()), Ok(Receipt::Accepted));
+        for field in ["id", "action", "target"] {
+            let mut wrong = accepted.clone();
+            wrong[field] = json!("wrong");
+            assert_eq!(parse_ack(wrong), Ok(Receipt::Unconfirmed));
+        }
+        for error in ["unconfirmed", "other"] {
+            assert_eq!(parse_ack(json!({"error":error})), Ok(Receipt::Unconfirmed));
+        }
+        assert!(parse_ack(json!({"error":"busy"})).is_err());
+        assert_eq!(receipt(b"", &op), Ok(Receipt::Unconfirmed));
         let mut data =
             json!({"id":id,"action":"install","state":"running","progress":null,"error":null});
         let parse = |value: &Value| parse_job(value.to_string().as_bytes());
@@ -324,18 +530,41 @@ mod tests {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("job");
-        assert_eq!(read_job(&path), Ok(None));
+        assert_eq!(read_job(&path, "status.json"), Ok(None));
         symlink(tmp.path(), &path).unwrap();
-        assert!(read_job(&path).is_err());
+        assert!(read_job(&path, "status.json").is_err());
     }
 
     #[test]
     fn only_an_explicitly_stopped_service_is_inactive() {
-        assert_eq!(active_state(b"inactive\n"), Ok(false));
-        assert_eq!(active_state(b"failed"), Ok(false));
-        assert_eq!(active_state(b"activating"), Ok(true));
-        assert_eq!(active_state(b"deactivating"), Ok(true));
-        assert!(active_state(b"").is_err());
-        assert!(active_state(b"unknown").is_err());
+        let stopped = "ActiveState=failed\nSubState=failed\nControlPID=0\nMainPID=0\nJob=\n";
+        assert_eq!(active_state(stopped.as_bytes()), Ok(false));
+        assert_eq!(
+            active_state(
+                stopped
+                    .replace("ActiveState=failed", "ActiveState=inactive")
+                    .replace("SubState=failed", "SubState=dead")
+                    .as_bytes()
+            ),
+            Ok(false)
+        );
+        for change in [
+            "Job=2",
+            "ControlPID=4",
+            "MainPID=3",
+            "SubState=stop",
+            "ActiveState=activating",
+            "ActiveState=deactivating",
+        ] {
+            let field = change.split_once('=').unwrap().0;
+            let sample = stopped
+                .lines()
+                .map(|s| if s.starts_with(field) { change } else { s })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(active_state(sample.as_bytes()), Ok(true), "{change}");
+        }
+        assert!(active_state(b"ActiveState=failed").is_err());
+        assert!(active_state(b"ActiveState=unknown").is_err());
     }
 }

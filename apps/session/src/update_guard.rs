@@ -16,6 +16,11 @@ pub(crate) fn armada_supported() -> bool {
 pub(crate) fn check() -> wdeck_launcher::Result<()> {
     let armada = armada_supported();
     if armada {
+        match wdeck_device::armada::handoff_pending() {
+            Ok(false) => (),
+            Ok(true) => return Err(LauncherError::SystemUpdating),
+            Err(_) => return Err(LauncherError::SystemActivityUnknown),
+        }
         match wdeck_device::armada::job() {
             Ok(Some(job)) if job.state == "running" => {
                 match wdeck_device::armada::worker_active() {

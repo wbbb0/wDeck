@@ -19,6 +19,7 @@ impl Core {
         if matches!(screen, Screen::Hub | Screen::Armada) {
             if u.armada_supported()
                 && !u.active()
+                && !u.armada_locked()
                 && !u.unverified_deployment()
                 && u.missed_boot.is_none()
             {

@@ -321,6 +321,7 @@ impl Core {
         role: Role,
         action: SystemAction,
         seat: PowerSeat,
+        confirmed: Option<&Review>,
     ) -> Result<()> {
         if self.control.power_exit.is_some()
             || !self.pending_player.is_empty()
@@ -336,13 +337,15 @@ impl Core {
         let Ok(review) = self.exit_review(close) else {
             return self.render_page(role);
         };
-        if self
-            .pages
-            .permits
-            .get(&role)
-            .and_then(|p| p.power.as_deref())
-            != Some(&review)
-        {
+        let approved = if role == UPDATES {
+            confirmed
+        } else {
+            self.pages
+                .permits
+                .get(&role)
+                .and_then(|p| p.power.as_deref())
+        };
+        if approved != Some(&review) {
             return self.render_page(role);
         }
         let drafts = self.power_drafts();

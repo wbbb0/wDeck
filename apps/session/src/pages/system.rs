@@ -1169,6 +1169,15 @@ impl Core {
     }
 
     pub(super) fn execute(&mut self, role: Role, key: &str) -> Result<()> {
+        self.execute_reviewed(role, key, None)
+    }
+
+    pub(super) fn execute_reviewed(
+        &mut self,
+        role: Role,
+        key: &str,
+        confirmed: Option<&power::Review>,
+    ) -> Result<()> {
         if self.control.leaving.is_some() {
             return Ok(());
         }
@@ -1199,7 +1208,7 @@ impl Core {
         ) else {
             return Ok(());
         };
-        self.begin_power_exit(role, action, seat)
+        self.begin_power_exit(role, action, seat, confirmed)
     }
 }
 

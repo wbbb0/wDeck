@@ -185,7 +185,7 @@ impl Settings {
                 }
             }
             RemoveRule(id) => self.rules.retain(|r| r.id != id),
-            _ => anyhow::bail!("浏览器设置已失效"),
+            _ => anyhow::bail!("Firefox 扩展设置已失效"),
         }
         Ok(())
     }

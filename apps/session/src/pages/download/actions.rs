@@ -93,7 +93,7 @@ impl Core {
         self.push(DOWNLOADS, View::Download(Screen::Add))
     }
     fn reset_download_form(&mut self) {
-        self.pages.browser_rule_drafts.remove(&DOWNLOADS);
+        self.pages.browser_rule_draft = None;
         // A replacement can enter Add again before the file provider's next tick.
         self.withdraw_file_view(DOWNLOADS, &View::Download(Screen::Add));
         self.withdraw_file_view(DOWNLOADS, &View::Download(Screen::Settings));
@@ -124,18 +124,10 @@ impl Core {
         Ok(())
     }
     pub(crate) fn download_back(&mut self, role: Role, s: Screen) -> Result<()> {
-        if s == Screen::ReviewRule {
-            self.pages.browser_rule_drafts.remove(&role);
-        }
-        if role == SETTINGS {
-            if self.at_management_landing(role) {
-                return self.request_settings_back();
-            }
-            if let Some((parent, _)) = s.settings_parent() {
-                return self.navigate_settings(View::Download(parent), SettingsMove::Back);
-            }
-        }
         if role == DOWNLOADS {
+            if s == Screen::ReviewRule {
+                self.pages.browser_rule_draft = None;
+            }
             // A direct Firefox offer keeps the draft until its caller has
             // actually presented. An interrupted return can then be retried.
             if s == Screen::Add && self.at_management_landing(role) {
@@ -329,7 +321,7 @@ impl Core {
             }
             (Screen::More, "clear") => Screen::Clear,
             (Screen::More, "settings") => Screen::Settings,
-            (Screen::Settings, "browser") => Screen::Browser,
+            (Screen::More, "browser") => Screen::Browser,
             (
                 Screen::Browser
                 | Screen::DisableBrowser

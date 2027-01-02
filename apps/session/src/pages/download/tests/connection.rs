@@ -144,8 +144,7 @@ fn frame_actor_firefox_link_never_replaces_a_pending_rule() -> Result<()> {
         let _browser = Browser::connect(core, Uuid::new_v4(), Uuid::new_v4())?;
         core.poll_firefox()?;
         press(core, Screen::List, "downloads.more", "")?;
-        press(core, Screen::More, "settings", "")?;
-        press(core, Screen::Settings, "browser", "")?;
+        press(core, Screen::More, "browser", "")?;
         press(core, Screen::Browser, "rules", "")?;
         let url = "https://example.org/release.zip";
         press(core, Screen::Rules, "rule-url", url)?;
@@ -156,21 +155,20 @@ fn frame_actor_firefox_link_never_replaces_a_pending_rule() -> Result<()> {
         core.open_browser_offer(rejected)?;
         assert!(core.waiting.is_none());
         assert_eq!(shown(core, Screen::ReviewRule).revision, review);
-        assert_eq!(core.pages.browser_rule_drafts[&DOWNLOADS], url);
+        assert_eq!(core.pages.browser_rule_draft.as_deref(), Some(url));
         core.back(DOWNLOADS)?;
         shown(core, Screen::Rules);
         assert!(!core.receive_browser_link(rejected, now, BROWSER_URL));
 
         // Even a late draft under the same step must block a previously
-        // offered or already approved URL. Settings owns a separate draft.
-        core.pages.browser_rule_drafts.insert(SETTINGS, url.into());
+        // offered or already approved URL.
         for approved in [false, true] {
             let id = Uuid::new_v4();
             assert!(core.receive_browser_link(id, browser_time(), BROWSER_URL));
             if approved {
                 claim(core, id, false)?;
             }
-            core.pages.browser_rule_drafts.insert(DOWNLOADS, url.into());
+            core.pages.browser_rule_draft = Some(url.into());
             if approved {
                 present_actor(core, DOWNLOADS)?;
             } else {
@@ -178,12 +176,59 @@ fn frame_actor_firefox_link_never_replaces_a_pending_rule() -> Result<()> {
                 assert!(core.waiting.is_none());
             }
             shown(core, Screen::Rules);
-            assert_eq!(
-                core.pages.browser_rule_drafts.remove(&DOWNLOADS).as_deref(),
-                Some(url)
-            );
-            assert_eq!(core.pages.browser_rule_drafts[&SETTINGS], url);
+            assert_eq!(core.pages.browser_rule_draft.take().as_deref(), Some(url));
         }
+        no_browser_task(core)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_refreshes_more_and_extension_on_connection_changes() -> Result<()> {
+    connection_actor(|core| {
+        setup(core, &json!({"enabled":true}))?;
+        press(core, Screen::List, "downloads.more", "")?;
+        let before = shown(core, Screen::More);
+        assert_eq!(before.field("browser").unwrap().value, "等待连接");
+        let revision = before.revision;
+        let (browser, _) = Browser::connect(core, Uuid::new_v4(), Uuid::new_v4())?;
+        until(|| {
+            core.poll_firefox()?;
+            Ok(
+                (shown(core, Screen::More).field("browser").unwrap().value == "已连接")
+                    .then_some(()),
+            )
+        })?;
+        assert!(core
+            .pages
+            .authorize(DOWNLOADS, revision, "browser", "")
+            .is_none());
+        assert!(core
+            .update_page(&crate::updater::Screen::Components)
+            .field("component.firefox")
+            .is_none());
+        press(core, Screen::More, "browser", "")?;
+        press(core, Screen::Browser, "rules", "")?;
+        core.back(DOWNLOADS)?;
+        let connected = shown(core, Screen::Browser);
+        assert_eq!(connected.field("status").unwrap().value, "已连接");
+        let revision = connected.revision;
+        drop(browser);
+        forward(core)?;
+        until(|| {
+            core.poll_firefox()?;
+            Ok(
+                (shown(core, Screen::Browser).field("status").unwrap().value == "等待连接")
+                    .then_some(()),
+            )
+        })?;
+        assert!(core
+            .pages
+            .authorize(DOWNLOADS, revision, "rules", "")
+            .is_none());
+        assert!(shown(core, Screen::Browser).field("install").is_none());
+        core.back(DOWNLOADS)?;
+        shown(core, Screen::List);
         no_browser_task(core)
     })
 }

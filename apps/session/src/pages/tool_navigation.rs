@@ -77,7 +77,10 @@ impl Binding {
         let prompt = match (self.role, self.top()) {
             (GAME, Some(View::Remove(_) | View::MoveGame(_) | View::SteamInstall { .. })) => true,
             (DOWNLOADS, Some(View::Download(download::Screen::More))) => {
-                matches!(view, View::Download(download::Screen::Settings))
+                matches!(
+                    view,
+                    View::Download(download::Screen::Settings | download::Screen::Browser)
+                )
             }
             (DOWNLOADS, Some(View::Download(download::Screen::Duplicate(id)))) => {
                 matches!(&view, View::Download(download::Screen::Detail(task)) if task == id)

@@ -81,7 +81,10 @@ impl Service {
         Ok(())
     }
     pub(super) fn save(&mut self, db: &rusqlite::Connection, next: Settings) -> Result<()> {
-        ensure!(db::save_preference(db, PREF, &next)?, "无法保存浏览器设置");
+        ensure!(
+            db::save_preference(db, PREF, &next)?,
+            "无法保存 Firefox 扩展设置"
+        );
         if self.settings.grant != next.grant {
             self.list = List::default();
             self.commands.clear();
@@ -151,11 +154,11 @@ impl State {
         } else if p.enabled != Some(true) {
             (Disabled, "")
         } else if s.refresh_after_activation || s.registering.is_some() {
-            (Waiting, "正在检查助手")
+            (Waiting, "正在检查本机通信")
         } else if matches!(s.registration, Some(bridge::Registration::Outdated)) {
-            (Repair, "助手版本已变化，请修复")
+            (Repair, "本机通信组件版本已变化，请修复")
         } else if !s.enabled() {
-            (Repair, "找不到已注册的助手")
+            (Repair, "找不到本机通信组件")
         } else if connected {
             (
                 Connected,
@@ -170,9 +173,9 @@ impl State {
         } else if s.mismatch {
             (Outdated, "请更新 Firefox 扩展")
         } else if s.firefox_open {
-            (Waiting, "已注册助手，等待扩展连接")
+            (Waiting, "本机通信已启用，等待扩展连接")
         } else {
-            (Waiting, "助手已注册，请打开 Firefox")
+            (Waiting, "本机通信已启用，请打开 Firefox")
         };
         Status {
             state,
@@ -225,7 +228,7 @@ impl Core {
         s.dirty = true;
         s.mismatch = false;
         let Ok(status) = result else {
-            s.error = Some("无法核实助手或存在同名文件，请检查用户目录");
+            s.error = Some("无法核实本机通信组件或存在同名文件，请检查用户目录");
             s.stop();
             return Ok(());
         };
@@ -237,7 +240,7 @@ impl Core {
                 ..s.settings.clone()
             };
             if s.save(&self.db, next).is_err() {
-                s.error = Some("无法保存助手设置");
+                s.error = Some("无法保存本机通信设置");
             }
         }
         if !s.enabled() {
@@ -247,18 +250,18 @@ impl Core {
     }
     pub(crate) fn browser_action(&mut self, role: Role, a: Action) -> Result<()> {
         if self.ending_session()
-            || !matches!(role, pages::DOWNLOADS | pages::SETTINGS)
+            || role != pages::DOWNLOADS
             || !self.accepts_page_reply(role, self.focus.epoch)
         {
             return Ok(());
         }
-        let result = self.apply_browser_action(role, a);
+        let result = self.apply_browser_action(a);
         if result.is_err() {
-            self.inform("此操作暂不可用，请重新检查浏览器连接和任务状态");
+            self.inform("此操作暂不可用，请重新检查 Firefox 扩展连接和任务状态");
         }
         Ok(())
     }
-    fn apply_browser_action(&mut self, role: Role, a: Action) -> Result<()> {
+    fn apply_browser_action(&mut self, a: Action) -> Result<()> {
         use Action::*;
         let status = self.browser_downloads.status();
         ensure!(!status.busy);
@@ -289,7 +292,7 @@ impl Core {
             Open | Install => {
                 ensure!(self.has_application(APP));
                 if a == Install {
-                    let url = release().ok_or_else(|| anyhow::anyhow!("扩展尚未发布"))?;
+                    let url = release().ok_or_else(|| anyhow::anyhow!("Firefox 扩展尚未发布"))?;
                     self.open_firefox_install(url)?;
                 } else if self.tasks.desktop_runs.contains_key(&format!("app:{APP}")) {
                     self.go(&format!("app:{APP}"))?;
@@ -313,11 +316,9 @@ impl Core {
                 s.save(&self.db, next)?;
             }
             Recover(id) | Discard(id) => {
-                ensure!(role == pages::DOWNLOADS);
                 self.resolve_intent(id, matches!(a, Recover(_)))?;
             }
             _ => {
-                ensure!(role == pages::DOWNLOADS);
                 self.browser_control(a)?;
             }
         }
@@ -338,7 +339,7 @@ impl Core {
                 && s.register(self.paths.home.clone(), RegistrationAction::Refresh)
                     .is_err()
             {
-                s.error = Some("无法检查助手");
+                s.error = Some("无法检查本机通信");
             }
         }
         if let Some((op, rx)) = &s.registering {

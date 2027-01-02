@@ -4,9 +4,10 @@ mod ui;
 
 use std::fmt;
 pub use store::{
-    apply_saved_calibrations, associate, copy, delete, install_schema, list, name,
-    name_with_gamepad, preset, preset_with_gamepad, rename, system_shortcuts, Direction,
-    LayoutInfo, LayoutPatch, LayoutSource, DESKTOP_ID, GAMEPAD_ID,
+    apply_saved_calibrations, associate, copy, default_directions, delete, direction_title,
+    install_schema, list, name, name_with_gamepad, preset, preset_with_gamepad, rename,
+    system_shortcuts, validate_directions, Direction, DirectionBinding, LayoutInfo, LayoutPatch,
+    LayoutSource, DESKTOP_ID, GAMEPAD_ID,
 };
 pub use ui::{LayoutEffect, LayoutSummary, Layouts, RuntimeLayout};
 

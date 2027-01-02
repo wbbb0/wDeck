@@ -11,6 +11,10 @@ use wdeck_input::{
 use companion::Scope;
 
 mod companion;
+mod directions;
+pub use directions::{default_directions, direction_title, validate_directions, DirectionBinding};
+#[cfg(test)]
+mod direction_tests;
 #[cfg(test)]
 mod shortcut_tests;
 mod shortcuts;
@@ -30,6 +34,9 @@ const MAX_ANCESTORS: usize = 16;
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LayoutPatch {
+    /// None follows the parent table; an empty table explicitly disables instructions.
+    #[serde(skip)]
+    pub directions: Option<Vec<DirectionBinding>>,
     pub bindings: BTreeMap<Button, Binding>,
     pub left_stick: Option<StickConfig>,
     pub right_stick: Option<StickConfig>,
@@ -147,6 +154,9 @@ impl LayoutPatch {
     }
 
     pub(crate) fn preview(&self, mut base: Preset) -> Result<Preset> {
+        if let Some(table) = &self.directions {
+            validate_directions(table)?;
+        }
         base.bindings.extend(self.bindings.clone());
         if let Some(stick) = self.left_stick {
             base.left_stick = stick;
@@ -267,6 +277,7 @@ impl LayoutPatch {
 
     pub(crate) fn len(&self) -> usize {
         self.bindings.len()
+            + usize::from(self.directions.is_some())
             + usize::from(self.xbox_left.is_some())
             + usize::from(self.xbox_right.is_some())
             + usize::from(self.fn_xbox_left.is_some())
@@ -493,6 +504,7 @@ pub enum LayoutSource {
 #[derive(Clone, PartialEq)]
 pub(crate) struct LayoutPreset {
     pub(crate) value: Preset,
+    pub(crate) directions: Vec<DirectionBinding>,
     pub(crate) inherits_builtin_fn_source: bool,
     pub(crate) shortcut_revision: i64,
     pub(crate) shortcuts: BTreeMap<Button, Binding>,
@@ -505,6 +517,7 @@ pub(crate) struct LayoutPreset {
 impl LayoutPreset {
     fn builtin(value: Preset, shortcut_revision: i64) -> Self {
         Self {
+            directions: default_directions(),
             shortcut_revision,
             shortcuts: value.fn_bindings.clone(),
             value,
@@ -531,6 +544,9 @@ impl LayoutPreset {
             self.value.fn_bindings.insert(key, value);
         }
         self.value = patch.apply(self.value)?;
+        if let Some(table) = &patch.directions {
+            self.directions.clone_from(table);
+        }
         if let Some(key) = self.value.fn_button {
             self.shadowed_fn = self
                 .value

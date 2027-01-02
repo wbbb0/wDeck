@@ -158,9 +158,8 @@ function connect() {
 }
 
 function permissionsChanged(event) {
-  if (event.origins?.length || event.permissions?.some(p => capturePermissions.includes(p))) {
+  if (event.origins?.length) {
     invalidateCapture();
-    listenCapture();
     changed();
   }
 }

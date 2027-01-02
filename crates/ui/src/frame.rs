@@ -82,7 +82,16 @@ impl Context {
         self.check_badge();
     }
 
+    fn badge_current(&self, revision: u64) -> bool {
+        !self.frame.pending() && self.frame.badge.revision == revision && self.w.get_badge_visible()
+    }
+
     pub(super) fn check_badge(&mut self) {
+        // A candidate may bind its own badge early. Its first proof must
+        // come from a new draw after the host has actually committed.
+        if self.frame.pending() {
+            return;
+        }
         let proof = &mut self.frame.badge;
         let Some((service, ticket)) = proof.ticket else {
             return;
@@ -114,7 +123,7 @@ impl Context {
             .spawn(move || {
                 let presented = draw_window(
                     window,
-                    move |c| c.frame.badge.revision == revision && c.w.get_badge_visible(),
+                    move |c| Instant::now() < until && c.badge_current(revision),
                     Some(until),
                 )
                 .is_ok();
@@ -124,7 +133,7 @@ impl Context {
                         let Some(rt) = rt.as_mut() else { return };
                         let c = &mut rt.c;
                         c.frame.badge.drawing = false;
-                        if c.frame.badge.revision == revision && c.w.get_badge_visible() {
+                        if c.badge_current(revision) {
                             c.link.send(Command::BadgePresented {
                                 service,
                                 ticket,
@@ -556,6 +565,9 @@ impl Context {
                     app.finish_frame(self, false);
                 }
                 self.frame.discard(app);
+                // Revoke the old proof even if the same window stays mapped.
+                // The in-flight worker owns its slot until it returns.
+                self.badge_ticket(None);
                 self.frame.draw = false;
                 self.frame.target = Some(target.clone());
                 self.frame.ready = None;
@@ -589,6 +601,7 @@ impl Context {
                 self.frame.ready = None;
                 self.frame.opening_add = None;
                 app.finish_frame(self, true);
+                self.check_badge();
                 if self.timed {
                     window::timing(self.role, "input-ready");
                 }
@@ -606,6 +619,7 @@ impl Context {
                 }
             }
             Event::CancelFrame(target) if self.frame.target.as_ref() == Some(target) => {
+                self.badge_ticket(None);
                 self.frame.target = None;
                 self.frame.ready = None;
                 self.frame.discard(app);
@@ -665,7 +679,7 @@ fn start_worker() -> Sender<Submission> {
                 Submission::First(frame) => present(frame),
                 Submission::Public(proof) => {
                     let ticket = *proof;
-                    present_window(ticket.window, move |c| c.public_frame(ticket))
+                    draw_window(ticket.window, move |c| c.public_frame(ticket), None)
                 }
             }
             .is_ok();
@@ -712,7 +726,18 @@ fn start_worker() -> Sender<Submission> {
 
 fn present(frame: &Frame) -> Result<()> {
     let ticket = frame.clone();
-    present_window(ticket.target.window, move |c| c.matches_frame(&ticket))
+    draw_window(
+        ticket.target.window,
+        move |c| {
+            if !c.matches_frame(&ticket) {
+                return false;
+            }
+            // Only this exact first-frame submission may open the draw gate.
+            c.frame.draw = true;
+            true
+        },
+        None,
+    )
 }
 
 // A best-effort draw must never sit ahead of the next focus handoff or
@@ -747,16 +772,9 @@ fn draw_preview(proof: PublicPresentation) -> bool {
 
 /// Call on a bounded worker. The predicate runs on the UI thread immediately
 /// before drawing. Callers must revalidate their own content on completion.
-pub(crate) fn present_window(
-    window: u32,
-    current: impl FnOnce(&Context) -> bool + Send + 'static,
-) -> Result<()> {
-    draw_window(window, current, None)
-}
-
 fn draw_window(
     window: u32,
-    current: impl FnOnce(&Context) -> bool + Send + 'static,
+    current: impl FnOnce(&mut Context) -> bool + Send + 'static,
     until: Option<Instant>,
 ) -> Result<()> {
     let (conn, _) = x11rb::connect(None)?;
@@ -777,10 +795,9 @@ fn draw_window(
         let window = RT.with(|slot| {
             let mut runtime = slot.borrow_mut();
             let rt = runtime.as_mut()?;
-            if window::window_id(&rt.c.w).ok() != Some(window) || !current(&rt.c) {
+            if window::window_id(&rt.c.w).ok() != Some(window) || !current(&mut rt.c) {
                 return None;
             }
-            rt.c.frame.draw = true;
             Some(rt.c.w.clone_strong())
         });
         let Some(w) = window else { return };

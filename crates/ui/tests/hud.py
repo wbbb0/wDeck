@@ -105,6 +105,46 @@ def directions(link, blank, output=None):
     send(link, {"Theme": {}})
 
 
+def prepare_badge(binary, tmp, role):
+    """A passive badge cannot draw a candidate or certify it before commit."""
+    write = nested["smoke"]["write"]
+    with client(binary, role, tmp) as (link, window):
+        send(link, {"Theme": dict(light=False, quiet=True, reduced=True)})
+
+        def badge(ticket, state):
+            write(link, {"RemoteBadge": dict(ticket=ticket, keyboard=None,
+                          badge=dict(service=99, dock="top_left", state=state))})
+
+        # Same mapped host and position, so the previous placement is live
+        # when the candidate arrives, even without a new layout pass.
+        badge(1, "waiting")
+        expect(link, {"BadgePresented": dict(service=99, ticket=1, visible=True)}, 1)
+        prior = shot(link, 701, 1)
+        for generation in (2, 3):
+            target = dict(generation=generation, task=role, window=window, sidebar=False)
+            write(link, {"PrepareFrame": target})
+            expect(link, {"FramePrepared": target})
+            write(link, {"Activation": dict(generation=generation, active=True,
+                                             visible=True, task=role)})
+            badge(generation, "connected")
+            write(link, {"Ping": 702})
+            expect(link, {"Pong": 702}, generation)
+            reply = select.select([link], [], [], .25)[0]
+            assert not difference(prior, ImageGrab.grab().convert("RGB")), "candidate leaked"
+            assert not reply, "early badge proof"
+            if generation == 2:
+                write(link, {"CancelFrame": target})
+                continue
+            frame = dict(target=target, content=0)
+            write(link, {"PresentFrame": frame})
+            expect(link, {"FrameReady": frame}, generation)
+            assert not select.select([link], [], [], .15)[0], "proof during handoff"
+            write(link, {"CommitFrame": frame})
+            expect(link, {"BadgePresented": dict(service=99, ticket=generation,
+                                                 visible=True)}, generation)
+            assert difference(prior, shot(link, 703, generation))
+
+
 def remote_indicator(binary, tmp, role):
     generation = 2 if role == "shell" else 1
 
@@ -626,6 +666,7 @@ if __name__ == "__main__":
     binaries = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="wdeck-hud-") as root:
         for role in ("shell", "switcher"):
+            prepare_badge(binaries / f"wdeck-{role}", Path(root), role)
             remote_indicator(binaries / f"wdeck-{role}", Path(root), role)
         shell(binaries / "wdeck-shell", Path(root))
         close_to_hud(binaries / "wdeck-shell", Path(root))

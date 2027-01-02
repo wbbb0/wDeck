@@ -386,13 +386,113 @@ class Backend(Fixture):
             path.write_bytes(temp.read_bytes())
             path.chmod(0o644)
             raise Loss()
-        with patch.object(c, "publish_missing", race), self.assertRaises(Loss):
+        with patch.object(c, "rename_atomic", race), self.assertRaises(Loss):
             self.service.apply(AUTH, *key)
         self.restart()
         with self.assertRaisesRegex(RuntimeError, "unverified repair owner"):
             self.service.recover()
         self.assertEqual(policy.read_bytes(), HELPER["POLICY"])
         self.assertEqual(self.status(), "recovering")
+
+    def test_compensation_checks_the_actual_file_moved_out_of_the_public_name(self):
+        self.apply()
+        policy = self.adapter.targets[KEY + "policy.rules"][0]
+        policy.unlink()
+        self.adapter.fail = True
+        move = c.rename_atomic
+        def race(source, dest, **kw):
+            if source == policy:
+                policy.write_bytes(b"external")
+            move(source, dest, **kw)
+        with patch.object(c, "rename_atomic", race):
+            key = self.apply("repair", None, c.ACCEPTED)
+        self.assertEqual(policy.read_bytes(), b"external")
+        self.restart()
+        with self.assertRaisesRegex(RuntimeError, "unresolved component"):
+            self.service.recover()
+        self.assertEqual(self.service.status(AUTH, *key), c.ACCEPTED)
+        self.assertEqual(policy.read_bytes(), b"external")
+
+    def test_compensation_preserves_both_files_when_another_writer_reclaims_the_name(self):
+        self.apply()
+        policy = self.adapter.targets[KEY + "policy.rules"][0]
+        policy.unlink()
+        self.adapter.fail = True
+        move = c.rename_atomic
+        def race(source, dest, **kw):
+            if source == policy:
+                other = self.root / "independent"
+                other.write_bytes(HELPER["POLICY"])
+                other.chmod(0o644)
+                other.replace(policy)
+                move(source, dest, **kw)
+                policy.write_bytes(b"second writer")
+                policy.chmod(0o644)
+            else:
+                move(source, dest, **kw)
+        with patch.object(c, "rename_atomic", race):
+            key = self.apply("repair", None, c.ACCEPTED)
+        held = c.staging(policy, key[0]) / "held"
+        self.assertEqual(held.read_bytes(), HELPER["POLICY"])
+        self.assertEqual(policy.read_bytes(), b"second writer")
+        self.restart()
+        with self.assertRaisesRegex(RuntimeError, "unresolved component"):
+            self.service.recover()
+        self.assertEqual(held.read_bytes(), HELPER["POLICY"])
+        self.assertEqual(policy.read_bytes(), b"second writer")
+
+    def _race_replacement(self, restoring):
+        self.apply()
+        helper = self.adapter.targets[KEY + "update-helper"][0]
+        if restoring:
+            self.apply("update", "B")
+        move = c.rename_atomic
+        def race(source, dest, **kw):
+            if kw.get("exchange"):
+                self.assertEqual(dest, helper)
+                helper.write_bytes(b"external")
+            move(source, dest, **kw)
+        with patch.object(c, "rename_atomic", race):
+            key = self.apply("restore", None, c.ACCEPTED) if restoring else self.apply("update", "B", c.ACCEPTED)
+        self.assertEqual(helper.read_bytes(), b"external")
+        incoming = c.staging(helper, key[0]) / "incoming"
+        self.assertIn(b"# A" if restoring else b"# B", incoming.read_bytes())
+        self.restart()
+        with self.assertRaisesRegex(RuntimeError, "unresolved component"):
+            self.service.recover()
+        self.assertEqual(helper.read_bytes(), b"external")
+
+    def test_update_preserves_the_actual_displaced_file(self):
+        self._race_replacement(False)
+
+    def test_restore_preserves_the_actual_displaced_file(self):
+        self._race_replacement(True)
+
+    def test_writer_after_exchange_keeps_both_versions_until_reconciliation(self):
+        self.apply()
+        helper = self.adapter.targets[KEY + "update-helper"][0]
+        previous = helper.read_bytes()
+        move = c.rename_atomic
+        def race(source, dest, **kw):
+            move(source, dest, **kw)
+            if kw.get("exchange"):
+                helper.write_bytes(b"late change")
+        with patch.object(c, "rename_atomic", race):
+            key = self.apply("update", "B", c.ACCEPTED)
+        stage = c.staging(helper, key[0])
+        self.assertEqual((stage / "held").read_bytes(), previous)
+        self.assertEqual(helper.read_bytes(), b"late change")
+        self.restart()
+        with self.assertRaisesRegex(RuntimeError, "unresolved component"):
+            self.service.recover()
+        # Simulate independent reconciliation and preservation of both files.
+        helper.rename(self.root / "external")
+        (stage / "held").rename(helper)
+        stage.rmdir()
+        self.service.recover()
+        self.assertEqual(self.service.status(AUTH, *key), c.FAILED)
+        self.assertEqual(helper.read_bytes(), previous)
+        self.assertEqual((self.root / "external").read_bytes(), b"late change")
 
     def test_unmanaged_group_requires_exact_reviewed_legacy_digest(self):
         self.apply()
@@ -541,11 +641,12 @@ class Backend(Fixture):
         managed = dict.fromkeys(keys, b"managed")
         self.service._publish("power", {}, legacy)
         published = []
-        replace = Path.replace
-        def record(source, target):
-            published.append(target.name)
-            return replace(source, target)
-        with patch.object(Path, "replace", record):
+        move = c.rename_atomic
+        def record(source, target, **kw):
+            if kw.get("exchange"):
+                published.append(target.name)
+            return move(source, target, **kw)
+        with patch.object(c, "rename_atomic", record):
             self.service._publish("power", legacy, managed)
             self.assertEqual(published, [Path(key).name for key in keys])
             published.clear()

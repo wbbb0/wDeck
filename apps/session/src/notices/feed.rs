@@ -500,20 +500,28 @@ impl Notice {
                     id if id.starts_with("save-sync:") => "存档管理",
                     _ => "查看任务",
                 };
-                page.push(Field::new("notices.task", label).action());
+                page.push(Field::new("notices.task", label).jump());
             }
             Source::Media(target) => {
                 page.notice_thumbnail.clone_from(&self.toast.thumbnail);
                 page.push(
                     Field::new("notices.gallery", "在图库中查看")
-                        .action()
+                        .jump()
                         .off(target.is_none()),
                 );
             }
             Source::Download(buttons) if !self.closed => {
                 for (index, button) in buttons.iter().enumerate() {
-                    let mut field =
-                        Field::new(format!("notices.action.{index}"), button.label()).action();
+                    let field = Field::new(format!("notices.action.{index}"), button.label());
+                    let mut field = match button {
+                        DownloadAction::Pause(_) => field.action(),
+                        DownloadAction::Open
+                        | DownloadAction::Firefox(_)
+                        | DownloadAction::Browser(..)
+                        | DownloadAction::Completed(_)
+                        | DownloadAction::Details(_)
+                        | DownloadAction::Locate(_) => field.jump(),
+                    };
                     field.edit_generation = self.arrival;
                     page.push(field);
                 }

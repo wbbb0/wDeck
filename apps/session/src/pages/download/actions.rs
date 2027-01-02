@@ -124,20 +124,17 @@ impl Core {
         let Some(t) = self.downloads.get(id) else {
             return self.show_list();
         };
-        if quick(t).is_empty() {
-            return Ok(());
-        }
-        if t.done() {
-            return self.download_file(id, DownloadAction::Locate);
-        }
-        if t.live() {
-            self.downloads.pause(Some(id));
-        } else if t.needs_link() {
-            return self.choose_link(id);
-        } else if t.needs_reset() {
-            return self.push(DOWNLOADS, View::Download(Screen::Restart(id)));
-        } else {
-            self.downloads.resume(Some(id));
+        match quick(t) {
+            None => return Ok(()),
+            Some(Quick::Locate) => return self.download_file(id, DownloadAction::Locate),
+            Some(Quick::Pause) => self.downloads.pause(Some(id)),
+            Some(Quick::Link) => return self.choose_link(id),
+            Some(Quick::Restart) => {
+                return self.push(DOWNLOADS, View::Download(Screen::Restart(id)))
+            }
+            Some(Quick::Retry | Quick::Resume) => {
+                self.downloads.resume(Some(id));
+            }
         }
         self.refresh_downloads(true)
     }

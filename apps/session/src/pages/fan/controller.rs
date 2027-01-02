@@ -221,6 +221,7 @@ impl Controller {
     pub(in crate::pages) fn entry(&self) -> Option<Field> {
         self.enabled.then(|| {
             Field::new("fan.curve", "风扇曲线")
+                .child()
                 .glyph("power")
                 .unavailable_if(
                     !self.connected(),

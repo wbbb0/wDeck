@@ -406,6 +406,14 @@ mod tests {
         let latest = notices.page(false);
         assert_eq!(latest.notice_expanded, header);
         assert!(latest.body.contains("55%"));
+        assert_eq!(
+            latest.field("notices.action.0").unwrap().control,
+            wdeck_protocol::Control::Jump
+        );
+        assert_eq!(
+            latest.field("notices.action.1").unwrap().control,
+            wdeck_protocol::Control::Action
+        );
         assert!(!latest.fields[0].notice_new);
         assert!(notices.action(page.revision, "notices.action.1").is_err());
         assert_eq!(
@@ -509,6 +517,14 @@ mod tests {
         assert!(changes.changed && changes.banner.is_none());
         let page = notices.page(false);
         notices.action(page.revision, &page.fields[0].key).unwrap();
+        assert_eq!(
+            notices
+                .page(false)
+                .field("notices.action.1")
+                .unwrap()
+                .control,
+            wdeck_protocol::Control::Jump
+        );
         assert_eq!(
             notices.action(page.revision, "notices.action.1").unwrap(),
             Effect::Download(Action::Locate(key(&queue.tasks[0])))

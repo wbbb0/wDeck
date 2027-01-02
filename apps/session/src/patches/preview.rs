@@ -27,7 +27,7 @@ pub(super) fn summary(
         ]);
     let back = Field::new("back", "返回修改").cancel();
     let location = Field::new("patch.target", "更改安装目录")
-        .action()
+        .child()
         .footer(Nav::X, Emphasis::Normal);
     let Some(plan) = plan else {
         page.note = "未通过安装检查，请返回修改或更改安装目录。".into();
@@ -46,7 +46,7 @@ pub(super) fn summary(
                 "新增 {} 个文件 · 替换 {} 个文件",
                 plan.added, plan.replaced
             ))
-            .action(),
+            .child(),
     );
     page.push(
         Field::new("patch.space", "游戏盘预计峰值空间")
@@ -169,8 +169,8 @@ impl Details {
                     .to_string_lossy(),
             );
             page.push(match change.action {
-                Action::CreateDirectory => field.value("创建目录").glyph("folder").action(),
-                Action::MergeDirectory => field.value("合并目录").glyph("folder").action(),
+                Action::CreateDirectory => field.value("创建目录").glyph("folder").child(),
+                Action::MergeDirectory => field.value("合并目录").glyph("folder").child(),
                 Action::Add => field.value("新增").readonly(),
                 Action::Replace => field.value("替换").readonly(),
             });
@@ -292,6 +292,10 @@ mod tests {
         let blocked = summary("Game", &source, "补丁根目录", &target, None, 0, None);
         assert!(
             blocked.field("patch.install").is_none() && blocked.field("patch.details").is_none()
+        );
+        assert_eq!(
+            blocked.field("patch.target").unwrap().control,
+            Control::Link
         );
         assert_eq!(
             blocked.field("patch.target").unwrap().footer.unwrap().nav,

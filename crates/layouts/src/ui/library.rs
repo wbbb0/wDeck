@@ -30,7 +30,7 @@ impl Layouts {
                     "gamepad"
                 })
                 .note(mode)
-                .action();
+                .child();
             if group != Some(builtin) {
                 field = field.section(if builtin { "内置" } else { "我的预设" });
                 group = Some(builtin);
@@ -56,7 +56,10 @@ impl Layouts {
             }
             if !builtin {
                 preview.more = format!("layout.more.{id}");
-                model.button(&preview.more, "更多", Action::Open(View::More(id.clone())));
+                model.add(
+                    Field::new(&preview.more, "更多").menu(),
+                    Action::Open(View::More(id.clone())),
+                );
             }
             previews.push(preview);
             names.push(layout.name);
@@ -142,9 +145,8 @@ impl Layouts {
 
     pub(super) fn more_page(&self, db: &Connection, id: &str) -> Result<Model> {
         let mut m = Model::menu("layout.more", store::row(db, id)?.name);
-        m.button(
-            "layout.copy",
-            "复制并编辑",
+        m.add(
+            Field::new("layout.copy", "复制并编辑").child(),
             Action::Edit(EditTarget::New(id.into())),
         );
         m.button(

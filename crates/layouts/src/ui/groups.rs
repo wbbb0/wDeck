@@ -503,7 +503,7 @@ impl Layouts {
         model.add(
             Field::new("layout.group.custom", "自定义")
                 .value(if current.is_none() { "当前" } else { "" })
-                .action()
+                .child()
                 .off(active.is_empty()),
             Action::Custom(GroupSource::Buttons(source, tab)),
         );
@@ -541,7 +541,7 @@ impl Layouts {
             model.add(
                 Field::new(key, source.title(self))
                     .value(self.describe(&source.binding(self, &effective, draft.fn_layer)))
-                    .action(),
+                    .child(),
                 Action::Open(View::Binding(
                     source,
                     if effective.mode == OutputMode::MappedXbox {

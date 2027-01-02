@@ -67,7 +67,11 @@ impl Directory {
             .skip(self.page * PAGE_SIZE)
             .take(PAGE_SIZE)
         {
-            page.push(Field::new(format!("folder.{index}"), folder).glyph("folder"));
+            page.push(
+                Field::new(format!("folder.{index}"), folder)
+                    .child()
+                    .glyph("folder"),
+            );
         }
         let count = self.folders.len().div_ceil(PAGE_SIZE);
         if count > 1 {
@@ -148,6 +152,7 @@ fn connections(items: &[ConnectionInfo]) -> Page {
     for info in items.iter().filter(|c| supported(c)) {
         page.push(
             Field::new(connection_key(info), &info.label)
+                .child()
                 .value(info.endpoint.protocol.label())
                 .note(location(info, &info.root()))
                 .glyph("folder"),
@@ -237,12 +242,15 @@ fn overview(
             .unavailable_if(!valid && !config.enabled, reason),
     );
     page.push(
-        Field::new("target", "连接与目录").glyph("folder").note(
-            config
-                .target
-                .as_ref()
-                .map_or_else(|| "选择 SMB 或 WebDAV 目录".into(), |p| describe(p, items)),
-        ),
+        Field::new("target", "连接与目录")
+            .child()
+            .glyph("folder")
+            .note(
+                config
+                    .target
+                    .as_ref()
+                    .map_or_else(|| "选择 SMB 或 WebDAV 目录".into(), |p| describe(p, items)),
+            ),
     );
     page.row([
         Field::new("test", "测试连接")

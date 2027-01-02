@@ -883,7 +883,7 @@ impl Core {
                 );
                 page.push(
                     Field::new("transfer-choose", "选择其他卷上的游戏库")
-                        .action()
+                        .jump()
                         .off(self.transfers.reviewing_for(id)),
                 );
                 page.push(

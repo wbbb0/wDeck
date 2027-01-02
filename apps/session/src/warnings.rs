@@ -115,11 +115,11 @@ fn reader(entries: impl IntoIterator<Item = Entry>) -> Page {
             } else {
                 operation.label
             };
-            page.push(
-                Field::new(operation.key, label)
-                    .action()
-                    .off(!operation.enabled),
-            );
+            let field = Field::new(operation.key, label).off(!operation.enabled);
+            page.push(match operation.action {
+                Action::Components | Action::Proxy(_, ProxyAction::OpenSettings) => field.jump(),
+                Action::Switcher | Action::Proxy(_, ProxyAction::Retry) => field.action(),
+            });
         }
     }
     page
@@ -351,7 +351,7 @@ impl Warnings {
                         .collect::<Vec<_>>()
                         .join("；"),
                 )
-                .action(),
+                .child(),
         );
     }
 
@@ -477,6 +477,7 @@ mod tests {
         let mut feed = Page::new("notices", "通知").note("暂无通知");
         warnings.append_to_feed(&mut feed);
         assert_eq!(feed.fields[0].key, OPEN);
+        assert_eq!(feed.fields[0].control, Control::Link);
         assert!(feed.note.is_empty());
         assert!(!feed.fields[0].notice_new);
         assert!(warnings.update([], start + 5 * GRACE));
@@ -511,6 +512,15 @@ mod tests {
         assert!(page.body.contains("代理连接异常"));
         assert!(page.body.contains("测试警告"));
         assert_eq!(page.fields.len(), 3);
+        assert_eq!(page.field(SWITCHER).unwrap().control, Control::Action);
+        assert_eq!(
+            page.field("warnings.proxy.1.settings").unwrap().control,
+            Control::Jump
+        );
+        assert_eq!(
+            page.field("warnings.proxy.1.retry").unwrap().control,
+            Control::Action
+        );
         assert!(warnings.update([], now + 2 * GRACE));
         assert!(warnings.visible());
         assert!(warnings.action(SWITCHER).is_none());

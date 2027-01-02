@@ -109,29 +109,58 @@ fn detail(t: &Task) -> String {
     }
     v
 }
-fn quick(t: &Task) -> &'static str {
-    if t.record.remove || t.finishing() && t.active() {
-        ""
-    } else if t.done() {
-        if t.record.problem.is_some() {
-            ""
-        } else {
-            "定位"
+#[derive(Clone, Copy)]
+enum Quick {
+    Locate,
+    Pause,
+    Link,
+    Restart,
+    Retry,
+    Resume,
+}
+
+impl Quick {
+    fn presentation(self) -> (&'static str, Option<Navigation>) {
+        match self {
+            Self::Locate => ("定位", Some(Navigation::Jump)),
+            Self::Pause => ("暂停", None),
+            Self::Link => ("更换链接", Some(Navigation::Child)),
+            Self::Restart => ("重新下载", None),
+            Self::Retry => ("重试", None),
+            Self::Resume => ("继续", None),
         }
-    } else if t.live() {
-        "暂停"
-    } else if t.active() || matches!(t.record.problem, Some(Problem::Changed | Problem::Review)) {
-        ""
-    } else if t.needs_link() {
-        "更换链接"
-    } else if t.needs_reset() {
-        "重新下载"
-    } else if t.record.problem.is_some() {
-        "重试"
-    } else {
-        "继续"
     }
 }
+
+fn quick(t: &Task) -> Option<Quick> {
+    if t.record.remove || t.finishing() && t.active() {
+        None
+    } else if t.done() {
+        t.record.problem.is_none().then_some(Quick::Locate)
+    } else if t.live() {
+        Some(Quick::Pause)
+    } else if t.active() || matches!(t.record.problem, Some(Problem::Changed | Problem::Review)) {
+        None
+    } else if t.needs_link() {
+        Some(Quick::Link)
+    } else if t.needs_reset() {
+        Some(Quick::Restart)
+    } else if t.record.problem.is_some() {
+        Some(Quick::Retry)
+    } else {
+        Some(Quick::Resume)
+    }
+}
+
+fn quick_field((label, navigation): (&str, Option<Navigation>)) -> Field {
+    let field = Field::new("quick", label).primary();
+    match navigation {
+        Some(Navigation::Jump) => field.jump(),
+        Some(Navigation::Child) => field.child(),
+        None => field,
+    }
+}
+
 fn confirm(name: &str, note: impl Into<String>, label: &str) -> Page {
     Page::new("downloads.confirm", name)
         .note(note)
@@ -238,11 +267,12 @@ impl Core {
             } else {
                 t.status().to_owned()
             };
+            let (label, navigation) = quick(t).map_or(("", None), Quick::presentation);
             let mut f = Field::new(&key, &r.name)
                 .note(detail(t))
                 .value(state)
                 .glyph(glyph(&r.name))
-                .download(t.bytes(), r.total.unwrap_or(0), quick(t));
+                .download_with_navigation(t.bytes(), r.total.unwrap_or(0), label, navigation);
             f.control_generation = r.attempt;
             if r.problem.is_some() && !t.live() {
                 f = f.danger();
@@ -276,7 +306,7 @@ impl Core {
                 if self.download_ui.completed && d.tasks.iter().any(Task::done) {
                     p.push(Field::new("clear", "清除 wDeck 完成记录").danger());
                 }
-                p.push(Field::new("settings", "下载设置"));
+                p.push(Field::new("settings", "下载设置").jump());
                 p
             }
             Screen::Close => Page::new("downloads.close", "关闭下载管理？")
@@ -301,13 +331,14 @@ impl Core {
             Screen::Duplicate(_) => Page::new("downloads.duplicate", "相同下载已存在")
                 .style(Style::Menu)
                 .fields([
-                    Field::new("show", "查看任务"),
+                    Field::new("show", "查看任务").jump(),
                     Field::new("copy", "另存一份"),
                 ]),
             Screen::Settings => {
                 let c = &d.config;
                 Page::new("downloads.settings", "下载设置").fields([
                     Field::new("directory", "默认目录")
+                        .jump()
                         .section("wDeck 下载")
                         .value(c.directory.as_ref().map_or_else(
                             || "下载目录下的 wDeck".to_owned(),
@@ -348,7 +379,7 @@ impl Core {
                         .value(&a.name)
                         .note(hint)
                         .edit(255),
-                    Field::new("directory", "保存到").value(
+                    Field::new("directory", "保存到").jump().value(
                         a.directory
                             .as_ref()
                             .map_or_else(|| "选择目录".into(), |x| x.path().display().to_string()),
@@ -421,32 +452,34 @@ impl Core {
                         }
                         if let Some(file) = &r.published {
                             if r.problem.is_none() {
-                                p.push(Field::new("locate", "打开所在位置").primary());
+                                p.push(Field::new("locate", "打开所在位置").jump().primary());
                                 let (import, patch) = files::actions(&file.path());
                                 if import {
-                                    p.push(Field::new("import", "导入游戏"));
+                                    p.push(Field::new("import", "导入游戏").jump());
                                 }
                                 if patch {
-                                    p.push(Field::new("patch", "安装补丁"));
+                                    p.push(Field::new("patch", "安装补丁").jump());
                                 }
                             }
                             p.push(Field::new("forget", "移除记录").danger());
                         } else if !r.remove {
-                            if !quick(t).is_empty() {
-                                p.push(Field::new("quick", quick(t)).primary());
+                            if let Some(action) = quick(t) {
+                                p.push(quick_field(action.presentation()));
                             }
                             match r.problem {
                                 Some(Problem::NoSpace) => {
-                                    p.push(Field::new("storage", "前往存储管理"))
+                                    p.push(Field::new("storage", "前往存储管理").jump())
                                 }
-                                Some(Problem::Proxy) => p.push(Field::new("proxy", "前往代理设置")),
+                                Some(Problem::Proxy) => {
+                                    p.push(Field::new("proxy", "前往代理设置").jump())
+                                }
                                 _ => {}
                             }
                             if t.live() && !t.active() {
                                 p.push(Field::new("first", "优先下载"));
                             }
                             if !t.active() && !t.finishing() {
-                                p.push(Field::new("link", "更换链接"));
+                                p.push(Field::new("link", "更换链接").child());
                             }
                             if !t.finishing() {
                                 p.push(Field::new("cancel", "取消下载").danger());

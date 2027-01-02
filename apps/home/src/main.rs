@@ -78,24 +78,31 @@ impl Default for Home {
         let system = Panel::new(
             Page::new("system", "系统").style(Style::Tiles).fields([
                 Field::new("layouts", "按键布局管理")
+                    .jump()
                     .note("默认布局、按键预设与摇杆速度")
                     .glyph("gamepad"),
                 Field::new("updates", "更新")
+                    .jump()
                     .note("Armada、Steam 与运行器")
                     .glyph("update"),
                 Field::new("files", "文件管理")
+                    .jump()
                     .note("本地文件、移动设备与网络存储")
                     .glyph("folder"),
                 Field::new("system", "系统设置")
+                    .jump()
                     .note("网络、显示、声音与电源")
                     .glyph("settings"),
                 Field::new("disk", "存储管理")
+                    .jump()
                     .note("卷容量、游戏与存档占用")
                     .glyph("storage"),
                 Field::new("gallery", Role::App(ManagementKind::Gallery).caption())
+                    .jump()
                     .note("查看、分享与管理截图和视频")
                     .glyph("gallery"),
                 Field::new("downloads", Role::App(ManagementKind::Downloads).caption())
+                    .jump()
                     .note("添加链接与管理下载")
                     .glyph("download"),
             ]),
@@ -121,6 +128,15 @@ impl Default for Home {
         }
     }
 }
+fn play_navigation(game: &Game) -> Option<Navigation> {
+    match game.primary_action() {
+        GameAction::Details | GameAction::ImportTask | GameAction::Runner(_) => {
+            Some(Navigation::Jump)
+        }
+        _ => None,
+    }
+}
+
 fn prefetchable(g: &Game) -> bool {
     g.task.is_some()
         && !g.importing()
@@ -303,17 +319,19 @@ impl Home {
         self.layout = "library".into();
         c.show(
             Page::new("library", "游戏库").style(Style::Dialog).fields([
-                Field::new("add", "添加游戏").glyph("add").action(),
-                Field::new("sort", "排序").glyph("sort"),
-                Field::new("filter", "筛选").glyph("filter"),
+                Field::new("add", "添加游戏").jump().glyph("add"),
+                Field::new("sort", "排序").menu().glyph("sort"),
+                Field::new("filter", "筛选").child().glyph("filter"),
                 Field::new("search", "搜索游戏").glyph("search").action(),
                 Field::new("clear", "清除搜索与筛选")
                     .glyph("all")
                     .action()
                     .off(!self.current().filtered()),
-                Field::new("hidden", "已隐藏的游戏").glyph("hidden"),
-                Field::new("storage", "游戏库管理").glyph("storage"),
-                Field::new("steam-list", "Steam 游戏清单").glyph("steam"),
+                Field::new("hidden", "已隐藏的游戏").child().glyph("hidden"),
+                Field::new("storage", "游戏库管理").jump().glyph("storage"),
+                Field::new("steam-list", "Steam 游戏清单")
+                    .jump()
+                    .glyph("steam"),
             ]),
         );
     }
@@ -354,14 +372,17 @@ impl Home {
                 ),
             );
             p.push(
-                Field::new("category", "游戏类型").value(if lib.category.is_empty() {
-                    "全部类型"
-                } else {
-                    category_name(&lib.category)
-                }),
+                Field::new("category", "游戏类型")
+                    .menu()
+                    .value(if lib.category.is_empty() {
+                        "全部类型"
+                    } else {
+                        category_name(&lib.category)
+                    }),
             );
             p.push(
                 Field::new("maker", "制作组")
+                    .menu()
                     .value(lib.maker.as_ref().map_or("全部制作组", |(_, name)| name)),
             );
             p.push(
@@ -751,8 +772,9 @@ impl Home {
             w.set_condition(l.filtered());
             w.set_query(l.query.as_str().into());
         }
+        let featured = l.featured.get(l.featured_index).and_then(|&i| games.get(i));
+        c.library_navigation(featured.and_then(play_navigation), Navigation::Jump);
         if n != 2 {
-            let featured = l.featured.get(l.featured_index).map(|&i| &games[i]);
             if let Some(g) = featured {
                 w.set_name(g.name.as_str().into());
                 w.set_play(g.action().into());
@@ -1106,7 +1128,7 @@ impl wdeck_ui::Application for Home {
             }
             3 => {
                 w.set_data(c.render_panel(&mut self.system, true));
-                hints(&w, &[(Nav::X, "电源")]);
+                hints(&w, &[(Nav::A, "跳转"), (Nav::X, "电源")]);
             }
             _ => self.draw_library(c),
         }
@@ -1137,6 +1159,12 @@ mod tests {
             home.app_grid.toggle();
         }
         home.go(3);
+        assert!(home
+            .system
+            .page
+            .fields
+            .iter()
+            .all(|field| field.control == Control::Jump));
         assert!(home.system.locate("files"));
         assert!(home.system.locate("gallery"));
         assert_eq!(home.system.index, 5);
@@ -1423,6 +1451,7 @@ mod tests {
         let game = home.lib.select().unwrap();
         assert!(game.importing());
         assert_eq!(game.primary_action(), GameAction::ImportTask);
+        assert_eq!(play_navigation(&game), Some(Navigation::Jump));
         assert!(!prefetchable(&game));
         drop(game);
         home.lib.nav(Nav::Up);
@@ -1475,10 +1504,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(g.action(), "安装管理");
+        assert_eq!(play_navigation(&g), Some(Navigation::Jump));
         let command = g.primary_action();
         g.available = true;
         assert_eq!(command, GameAction::Details);
         assert_eq!(g.primary_action(), GameAction::Play);
+        assert_eq!(play_navigation(&g), None);
         g.state.running = true;
         g.available = false;
         assert_eq!(g.action(), "切回");
@@ -1502,6 +1533,7 @@ mod tests {
         ] {
             game.readiness = Some(state);
             assert_eq!(game.action(), state.label());
+            assert_eq!(play_navigation(&game), Some(Navigation::Jump));
             let command = game.primary_action();
             game.readiness = Some(RunnerReadiness::Ready);
             assert_eq!(command, GameAction::Runner(state));
@@ -1515,6 +1547,7 @@ mod tests {
         assert_eq!(game.action(), "切回");
         game.state.paused = true;
         assert_eq!(game.action(), "唤醒");
+        assert_eq!(play_navigation(&game), None);
         assert_eq!(game.primary_action(), GameAction::Play);
     }
 

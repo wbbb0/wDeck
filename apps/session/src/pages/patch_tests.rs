@@ -224,6 +224,7 @@ fn isolated_patch_returns() -> Result<()> {
     core.game_action(&id, GameAction::Menu)?;
     let menu = &core.pages.permits[&Role::Home].wire;
     assert!(menu.accepts(menu.revision, "patch", ""));
+    assert_eq!(menu.field("patch").unwrap().control, Control::Jump);
     core.field(Role::Home, menu.revision, "patch", String::new())?;
     pump(&mut core, false)?;
     let first = back(&mut core)?;
@@ -298,13 +299,15 @@ fn isolated_game_wizard() -> Result<()> {
     core.check_patch_candidate(&record)?;
     let menu = core.game_menu(&record);
     assert!(menu.accepts(menu.revision, "patch", ""));
+    assert_eq!(menu.field("patch").unwrap().control, Control::Jump);
     assert!(core
         .game_page(&record, GameTab::Info)
         .field("saves")
         .is_none());
     let install = core.game_page(&record, GameTab::Install);
     assert!(install.field("appid").is_some() && install.field("steam-state").is_some());
-    assert!(install.field("patch").is_some() && install.field("steam").is_some());
+    assert_eq!(install.field("patch").unwrap().control, Control::Link);
+    assert_eq!(install.field("steam").unwrap().control, Control::Action);
     assert!(install.field("library-transfer").is_none() && install.field("repair-entry").is_none());
     core.game_action(&id, GameAction::Menu)?;
     let revision = core.pages.permits[&Role::Home].wire.revision;

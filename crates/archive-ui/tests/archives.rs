@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use std::{fs, path::PathBuf, time::Duration};
 use uuid::Uuid;
 use wdeck_archive_ui::{Archives, ViewRef};
-use wdeck_protocol::{Page, PatchAction, PatchContent};
+use wdeck_protocol::{Control, Page, PatchAction, PatchContent};
 use wdeck_saves::{RootIdentity, SaveRoots, SaveStore};
 
 struct Fixture {
@@ -109,7 +109,10 @@ fn loose_saves_explain_group_exclusion_before_confirmation() -> Result<()> {
         .iter()
         .find(|v| v.label == "Save01.dat")
         .unwrap();
+    assert_eq!(slot.control, Control::Jump);
+    assert_eq!(page.field("add").unwrap().control, Control::Link);
     let key = slot.key.replace("open-", "exclude-");
+    assert_eq!(page.field(&key).unwrap().control, Control::Action);
     assert!(page.field(&key).unwrap().detail.contains("一起排除或恢复"));
     f.press(&key)?;
     assert_eq!(f.page().cursor, "cancel");

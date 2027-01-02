@@ -116,6 +116,8 @@ fn chooser_and_feature_toggles_are_independent_and_follow_ids() {
     let key = state.page().cursor;
     let id = key.strip_prefix("profile.").unwrap().to_owned();
     assert_eq!(state.page().field(&key).unwrap().label, "A");
+    assert_eq!(state.page().field(&key).unwrap().control, Control::Link);
+    assert_eq!(state.page().field("add").unwrap().control, Control::Link);
     assert!(state.back());
     for (_, field, _) in ASSIGNMENTS {
         assert!(matches!(
@@ -161,7 +163,20 @@ fn chooser_and_feature_toggles_are_independent_and_follow_ids() {
 fn add_and_use_is_one_change_and_cancel_returns_to_selector() {
     let mut state = state();
     state.facts.primary = Primary::Known(network());
+    assert_eq!(
+        state.page().field("current").unwrap().control,
+        Control::Menu
+    );
+    assert_eq!(
+        state.page().field("profiles").unwrap().control,
+        Control::Link
+    );
     enter(&mut state, "current", "");
+    assert_eq!(state.page().field("add").unwrap().control, Control::Link);
+    assert_eq!(
+        state.page().field("direct").unwrap().control,
+        Control::Action
+    );
     enter(&mut state, "add", "");
     assert_eq!(state.page().field("save").unwrap().label, "保存并使用");
     assert!(state.back());

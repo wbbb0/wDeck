@@ -16,10 +16,14 @@ impl Row {
         bytes: u64,
     ) -> Self {
         Self {
-            field: Field::new(key, label).note(detail),
+            field: Field::new(key, label).child().note(detail),
             bytes,
             children: vec![],
         }
+    }
+    fn jump(mut self) -> Self {
+        self.field = self.field.jump();
+        self
     }
     fn group(part: Part, rows: &[Row]) -> Self {
         let mut row = Self::new(
@@ -200,7 +204,7 @@ impl Core {
                 self.disk
                     .size(key)
                     .filter(|n| *n > 0)
-                    .map(|n| Row::new(key, name, "在文件管理中查看", n))
+                    .map(|n| Row::new(key, name, "在文件管理中查看", n).jump())
             })
             .collect();
         let (rows, other) = distribution(v, groups, other, d.full);
@@ -288,8 +292,11 @@ impl Core {
             if size.is_none() {
                 row.field.value = "—".into();
             }
-            if part == Part::Saves && !retained && r.install.origin.is_none() {
-                row.field = row.field.unavailable("缺少目录标识");
+            if part == Part::Saves {
+                row = row.jump();
+                if !retained && r.install.origin.is_none() {
+                    row.field = row.field.unavailable("缺少目录标识");
+                }
             }
             rows.push(row);
         }
@@ -302,7 +309,9 @@ impl Core {
         }
         if retained {
             p.push(
-                Field::new("associate", "关联重新安装的游戏").note("保留原资料、设置、布局和存档"),
+                Field::new("associate", "关联重新安装的游戏")
+                    .child()
+                    .note("保留原资料、设置、布局和存档"),
             );
         }
         p
@@ -316,11 +325,13 @@ impl Core {
                 if self.disk.report.finished && self.games.iter().any(|r| self.unmeasured(r)) {
                     p.push(
                         Field::new("unmeasured", "未统计的游戏")
+                            .child()
                             .note("所有卷 · 离线、未识别或超出统计范围"),
                     );
                 }
                 p.push(
                     Field::new("detached", "未安装")
+                        .child()
                         .value(self.disk.retained.len().to_string())
                         .note("卸载后保留的游戏数据"),
                 );
@@ -360,8 +371,10 @@ impl Core {
                     Screen::Prefix(_) => Page::new(format!("disk.prefix.{id}"), "Proton 前缀")
                         .note("独立环境可能包含当前存档和配置，卸载时将保留。")
                         .fields([
-                            Field::new("folder", "查看前缀目录").note(&r.install.name),
-                            Field::new("saves", "管理存档"),
+                            Field::new("folder", "查看前缀目录")
+                                .jump()
+                                .note(&r.install.name),
+                            Field::new("saves", "管理存档").jump(),
                         ]),
                     _ => {
                         let mut p =
@@ -376,7 +389,7 @@ impl Core {
                                         .note("由 Steam 管理安装和卸载"),
                                 );
                             } else if r.install.managed_location() {
-                                p.push(Field::new("saves", "存档管理"));
+                                p.push(Field::new("saves", "存档管理").jump());
                                 p.push(
                                     Field::new("uninstall", "卸载并保留数据")
                                         .action()
@@ -413,7 +426,9 @@ impl Core {
                 let start = offset(*start, records.len());
                 for r in records.iter().skip(start).take(PAGE) {
                     p.push(
-                        Field::new(format!("game:{}", r.install.id), &r.install.name).note(kind(r)),
+                        Field::new(format!("game:{}", r.install.id), &r.install.name)
+                            .child()
+                            .note(kind(r)),
                     );
                 }
                 buttons(&mut p, start, records.len());
@@ -430,6 +445,7 @@ impl Core {
                 for r in records.iter().skip(start).take(PAGE) {
                     p.push(
                         Field::new(format!("game:{}", r.install.id), &r.install.name)
+                            .child()
                             .note(r.install.id.to_string()),
                     );
                 }
@@ -620,12 +636,15 @@ mod tests {
             let (rows, other) = distribution(
                 &v,
                 vec![Row::new("games", "g", "", 24)],
-                vec![Row::new("art", "", "", 6)],
+                vec![Row::new("art", "", "", 6).jump()],
                 full,
             );
             assert_eq!(total(&rows), expected);
             assert_eq!(total(&other), 26);
             assert_eq!(other[0].bytes, 20);
+            assert!(rows.iter().all(|row| row.field.control == Control::Link));
+            assert_eq!(other[0].field.control, Control::Link);
+            assert_eq!(other[1].field.control, Control::Jump);
             assert_eq!(rows.iter().any(|r| r.field.key == "free"), full);
         }
     }

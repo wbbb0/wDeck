@@ -478,7 +478,21 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     )?);
     core.steam_list.screen = Screen::Detail(77);
     core.render_page(ROLE)?;
-    assert!(core.steam_list_page().field("list-game-details").is_some());
+    let detail = core.steam_list_page();
+    for key in ["list-game-details", "list-client"] {
+        assert_eq!(
+            detail.field(key).unwrap().control,
+            wdeck_protocol::Control::Jump
+        );
+    }
+    assert_eq!(
+        detail.field("list-edit").unwrap().control,
+        wdeck_protocol::Control::Link
+    );
+    assert_eq!(
+        detail.field("list-scan").unwrap().control,
+        wdeck_protocol::Control::Action
+    );
 
     core.steam_list_field("list-client", "")?;
     assert!(matches!(requests.try_recv()?, run::Start::SteamLibrary(_)));

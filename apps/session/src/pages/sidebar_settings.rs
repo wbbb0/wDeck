@@ -74,7 +74,7 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
                 .note("前往设置")
                 .glyph(&field.icon)
                 .off(field.disabled)
-                .action(),
+                .jump(),
         );
     }
     let (key, label, note) = if key == "bottom.seconds" {
@@ -97,7 +97,7 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
     };
     // Build a new action without the editor's value, defaults, submission
     // hints or interaction metadata. Preserve the original availability.
-    let mut action = Field::new(key, label).action().note(note);
+    let mut action = Field::new(key, label).jump().note(note);
     if let Some(id) = field.key.strip_prefix("device.wifi.update.") {
         action.key = format!("{SETTINGS_KEY}wifi-update.{id}");
     } else if let Some(id) = field.key.strip_prefix("device.wifi.proxy.") {
@@ -275,6 +275,7 @@ mod tests {
         ]);
         project(&view, &mut menu);
         let link = &menu.fields[0];
+        assert_eq!(link.control, Control::Jump);
         assert!(link.label.contains("4636aa75") && link.value.is_empty());
         assert!(menu.accepts(menu.revision, "device.wifi.disconnect", ""));
         assert!(menu.accepts(menu.revision, "device.wifi.forget.1", ""));
@@ -342,7 +343,7 @@ mod tests {
             page.field(key),
             Some(
                 &Field::new(key, "输入 Wi-Fi 密码")
-                    .action()
+                    .jump()
                     .note("前往设置连接")
                     .unavailable("正在连接")
             )
@@ -399,6 +400,8 @@ mod tests {
                 ]);
             project(&view, &mut menu);
             assert!(menu.field(create).is_none());
+            assert_eq!(menu.fields[0].control, Control::Jump);
+            assert_eq!(menu.fields[1].control, Control::Action);
             assert!(menu.fields[0].value.is_empty());
             assert!(menu.accepts(menu.revision, "sidebar.settings.open.0", ""));
             assert!(!menu.accepts(menu.revision, "sidebar.settings.open.0", "old"));

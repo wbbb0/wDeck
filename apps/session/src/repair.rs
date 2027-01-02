@@ -644,7 +644,7 @@ impl Draft {
                         "选择新位置"
                     },
                 )
-                .action(),
+                .jump(),
             );
         }
         page.push(Field::new("back", "取消").cancel());

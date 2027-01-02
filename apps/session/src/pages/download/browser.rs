@@ -4,6 +4,12 @@ use crate::downloads::firefox::model::{rule_url, Action, Rule, State, Status};
 
 const RULE_LIMIT: usize = 1024;
 
+impl Pages {
+    pub(crate) fn reviewing_download_rule(&self) -> bool {
+        self.browser_rule_drafts.contains_key(&DOWNLOADS)
+    }
+}
+
 pub(in crate::pages) fn rule_editor(page: &Page, key: &str, limit: usize) -> bool {
     page.id == "downloads.rules" && key == "rule-url" && limit == RULE_LIMIT
 }

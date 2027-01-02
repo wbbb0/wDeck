@@ -551,6 +551,11 @@ fn take(engine: &mut Engine) -> (Vec<InputEvent>, Vec<OutputEvent>) {
     for effect in engine.effects.drain(..) {
         match effect {
             Effect::Event(event) => events.push(event),
+            Effect::Shortcut { event, lease } => {
+                if lease.current() {
+                    events.push(event);
+                }
+            }
             Effect::Output(event) => output.push(event),
             Effect::KeyboardOutput { key, pressed } => {
                 output.push(OutputEvent::Button(OutputButton::Key(key), pressed))

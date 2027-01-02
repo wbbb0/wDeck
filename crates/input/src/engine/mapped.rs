@@ -167,6 +167,10 @@ impl Engine {
                     },
                 ..
             }) => false,
+            Effect::Shortcut {
+                event: InputEvent::MappedSystem { .. },
+                ..
+            } => false,
             Effect::Event(InputEvent::MappedSystem { action, .. }) => {
                 keep_keyboard_request && *action == SystemAction::ToggleKeyboard
             }

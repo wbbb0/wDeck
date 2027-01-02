@@ -1,5 +1,15 @@
 use super::*;
 
+pub(crate) fn reconnect(engine: &mut Engine, device: u64, now: Instant) {
+    let path = if device == 1 {
+        "inputplumber:xb360"
+    } else {
+        "inputplumber:keyboard"
+    };
+    engine.physical(PhysicalEvent::Disconnect { device }, now);
+    attach_at(engine, device, path, vec![], [0.; 6], now);
+}
+
 pub(crate) fn handheld(now: Instant, target: Target, preset: Preset) -> Engine {
     let mut engine = Engine::default();
     attach_at(&mut engine, 1, "inputplumber:xb360", vec![], [0.; 6], now);

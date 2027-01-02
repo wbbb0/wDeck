@@ -1046,6 +1046,11 @@ pub(crate) fn drain(
     for effect in engine.effects.drain(..) {
         match effect {
             Effect::Event(event) => outgoing.push(event),
+            Effect::Shortcut { event, lease } => {
+                if lease.current() && backend.seat_active() {
+                    outgoing.push(event);
+                }
+            }
             Effect::Output(event) if result.is_ok() => {
                 result = backend.output(event);
                 wrote = true;
@@ -1301,6 +1306,7 @@ fn retire_output(
     engine.pending = false;
     // These actions may have been queued before the route failed.
     engine.effects.retain(|effect| match effect {
+        Effect::Shortcut { .. } => false,
         Effect::Event(event) => !matches!(
             event,
             InputEvent::Navigate { pressed: true, .. }
@@ -1842,6 +1848,93 @@ mod fault_tests {
                     action: SystemAction::ToggleKeyboard
                 }]
             );
+        }
+    }
+
+    #[test]
+    fn remote_input_before_drain_cannot_borrow_a_reused_device_id() {
+        use crate::tests::gestures::*;
+        for (target, mapped) in [
+            (Target::Game { window: 2 }, false),
+            (Target::Game { window: 2 }, true),
+            (Target::Ui { window: 2 }, false),
+        ] {
+            for lost in [None, Some(1), Some(2)] {
+                let now = Instant::now();
+                let mut preset = if mapped {
+                    Preset::mapped_xbox()
+                } else {
+                    Preset::desktop()
+                };
+                let ui = matches!(target, Target::Ui { .. });
+                let binding = Binding::System {
+                    action: SystemAction::RemoteInput,
+                };
+                if ui {
+                    preset.fn_bindings.insert(Button::Up, binding);
+                } else {
+                    preset.bindings.insert(Button::Up, binding);
+                    preset.left_stick = StickConfig::for_mode(StickMode::Directions);
+                    preset.stick_directions[0][0] = Binding::System {
+                        action: SystemAction::RemoteInput,
+                    };
+                }
+                let mut engine = handheld(now, target, preset);
+                if mapped {
+                    engine.set_mapped_sources(Some([1, 2]));
+                    engine.private_route.request = Some(7);
+                    engine.set_mapped_active(true);
+                }
+                if ui {
+                    timed(&mut engine, 2, Button::BackLeft, true, now);
+                }
+                timed(&mut engine, 1, Button::Up, true, now);
+                timed(&mut engine, 1, Button::Up, false, now);
+                if !ui {
+                    for normalized in [-1., 0.] {
+                        engine.physical(
+                            PhysicalEvent::Axis {
+                                device: 1,
+                                axis: Axis::LeftY,
+                                raw: 0,
+                                normalized,
+                            },
+                            now,
+                        );
+                    }
+                }
+                if let Some(device) = lost {
+                    reconnect(&mut engine, device, now);
+                }
+                let (tx, rx) = mpsc::channel();
+                drain(&mut engine, &mut FailingOutput::default(), &tx).unwrap();
+                let count = rx
+                    .try_iter()
+                    .filter(|e| {
+                        matches!(
+                            e,
+                            InputEvent::System {
+                                action: SystemAction::RemoteInput,
+                                ..
+                            } | InputEvent::MappedSystem {
+                                action: SystemAction::RemoteInput,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                assert_eq!(
+                    count,
+                    if lost.is_some() {
+                        0
+                    } else if ui {
+                        1
+                    } else {
+                        2
+                    },
+                    "target={target:?} mapped={mapped} lost={lost:?}"
+                );
+            }
         }
     }
 

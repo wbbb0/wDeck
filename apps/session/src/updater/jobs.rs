@@ -10,6 +10,41 @@ pub(super) enum Change {
 }
 
 impl Center {
+    // A failed boot consumes the persistent expectation once. Keep its target
+    // in this session so an unrelated manual check cannot dismiss a mismatch.
+    pub(super) fn review_deployment(&mut self, notice: &mut Option<(bool, String)>) -> bool {
+        if self.active() {
+            return false;
+        }
+        let Some(local) = self.system.local.as_ref() else {
+            return false;
+        };
+        let Some(target) = self.prefs.deployment.as_ref().or(self.missed_boot.as_ref()) else {
+            return false;
+        };
+        let first = self.prefs.deployment.is_some();
+        if first && local.pending.is_some() {
+            if local.pending_digest.as_ref() != Some(target) {
+                self.job_error = "待重启版本与预期不符，请在 Armada 工具中核对".into();
+            } else {
+                self.job_error.clear();
+            }
+            return false;
+        }
+        if &local.digest == target {
+            if first {
+                *notice = Some((true, format!("已启动 Armada {}", local.current)));
+            }
+            self.missed_boot = None;
+            self.job_error.clear();
+        } else {
+            self.missed_boot = Some(target.clone());
+            self.job_error = "未启动预期的更新版本，请核对系统部署".into();
+        }
+        self.prefs.deployment = None;
+        first
+    }
+
     pub(super) fn observe_job(
         &mut self,
         epoch: u64,

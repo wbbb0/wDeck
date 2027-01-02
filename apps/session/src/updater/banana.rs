@@ -105,7 +105,7 @@ enum Kind {
 
 enum Completed {
     Local(Box<Selection>, bool, bool, Option<HashMap<Uuid, Receipt>>),
-    Checked(Release),
+    Checked(Result<Release>),
     Switched(Box<Selection>, bool),
     Prepared(Receipt),
 }
@@ -140,15 +140,14 @@ pub(crate) struct State {
     lease: Arc<()>,
     ready: HashMap<Uuid, Arc<ReadyPack>>,
     task: Option<Task>,
-    pub latest: Option<Release>,
+    latest: Option<Result<Release>>,
     pub progress: Progress,
     pub message: String,
     pub generation: u64,
     pub last: i64,
     attempted: i64,
-    stale_check: bool,
     pub(super) network_epoch: Arc<std::sync::atomic::AtomicU64>,
-    check_epoch: u64,
+    check_epoch: Option<u64>,
     broken: bool,
     pub damaged: bool,
 }
@@ -161,11 +160,24 @@ fn request_route(fixed: Option<&wdeck_proxy::Route>) -> Result<wdeck_proxy::Rout
 
 impl State {
     pub(super) fn network_changed(&mut self) {
-        self.stale_check = self
-            .task
-            .as_ref()
-            .is_some_and(|t| matches!(t.kind, Kind::Check { .. }));
-        self.latest = None;
+        self.check_epoch = None;
+        if self.latest.take().is_some() {
+            self.message.clear();
+        }
+    }
+    fn current_route(&self) -> bool {
+        self.check_epoch == Some(self.network_epoch.load(Ordering::Acquire))
+    }
+    fn check_message(&self) -> &'static str {
+        match &self.latest {
+            Some(Err(error)) => error,
+            Some(Ok(release)) if self.current() != Some(release) => {
+                "发现可用的 Banana Native 社区构建"
+            }
+            Some(Ok(_)) if self.damaged => "请重新安装当前构建或回退上一版",
+            Some(Ok(_)) => "已是最新版本",
+            None => "",
+        }
     }
     pub fn attach(&mut self, paths: &Paths, writable: bool, last: i64) {
         self.last = last;
@@ -284,6 +296,10 @@ impl State {
         let Some(data) = self.data.clone().filter(|_| !self.busy()) else {
             return;
         };
+        if matches!(kind, Kind::Check { .. }) {
+            self.check_epoch = Some(self.network_epoch.load(Ordering::Acquire));
+            self.latest = None;
+        }
         let (tx, events) = bounded(8);
         let cancel = Arc::new(AtomicBool::new(false));
         let job = Job {
@@ -329,20 +345,20 @@ impl State {
         if self.broken {
             return;
         }
-        self.stale_check = false;
-        self.check_epoch = self.network_epoch.load(Ordering::Acquire);
         self.attempted = db::now();
         let current = self.current().cloned();
-        self.latest = None;
         self.begin(
             Kind::Check { automatic },
             "正在检查社区发布",
             move |job, data| {
-                let route = request_route(None)?;
-                let found = release::latest(&job, Some(&route))?;
+                let found =
+                    request_route(None).and_then(|route| release::latest(&job, Some(&route)));
+                job.check()?;
                 install::ensure_current(&data, current.as_ref())?;
-                found.newer(current.as_ref())?;
-                Ok(Completed::Checked(found))
+                Ok(Completed::Checked(found.and_then(|release| {
+                    release.newer(current.as_ref())?;
+                    Ok(release)
+                })))
             },
         );
     }
@@ -366,8 +382,10 @@ impl State {
         let target = if rollback {
             &self.selection.previous.as_ref()?.release
         } else {
-            self.latest.as_ref().filter(|r| {
-                r.newer(self.current()) == Ok(true) || self.damaged && self.current() == Some(*r)
+            self.latest.as_ref()?.as_ref().ok().filter(|r| {
+                self.current_route()
+                    && (r.newer(self.current()) == Ok(true)
+                        || self.damaged && self.current() == Some(*r))
             })?
         };
         Some(Proposal {
@@ -548,14 +566,12 @@ impl Core {
             let mut check_again = false;
             let mut reload = false;
             let b = &mut self.updater.banana;
-            if (b.stale_check || b.check_epoch != b.network_epoch.load(Ordering::Acquire))
-                && matches!(task.kind, Kind::Check { .. })
-            {
+            if !b.current_route() && matches!(task.kind, Kind::Check { .. }) {
                 result = Err("网络已变化，请重新检查运行器更新");
             }
             let message = match result {
                 Ok(Completed::Local(selection, damaged, tools, ready)) => {
-                    if b.selection != *selection {
+                    if b.selection != *selection || !b.current_route() {
                         b.latest = None;
                     }
                     b.selection = *selection;
@@ -569,26 +585,22 @@ impl Core {
                     }
                     b.broken = false;
                     check_again = task.check_after_local;
-                    ""
+                    b.check_message()
                 }
-                Ok(Completed::Checked(release)) => {
-                    let same = b.current() == Some(&release);
-                    b.latest = Some(release);
-                    b.last = db::now();
-                    self.updater.prefs.last_banana = b.last;
-                    let _ = db::set(&self.db, "update_center", &self.updater.prefs);
-                    notice = !same
-                        && self.updater.prefs.notify
-                        && matches!(task.kind, Kind::Check { automatic: true });
-                    if same && b.damaged {
-                        "请重新安装当前构建或回退上一版"
-                    } else if same {
-                        "已是最新版本"
-                    } else {
-                        "发现可用的 Banana Native 社区构建"
+                Ok(Completed::Checked(result)) => {
+                    if let Ok(release) = &result {
+                        b.last = db::now();
+                        self.updater.prefs.last_banana = b.last;
+                        let _ = db::set(&self.db, "update_center", &self.updater.prefs);
+                        notice = b.current() != Some(release)
+                            && self.updater.prefs.notify
+                            && matches!(task.kind, Kind::Check { automatic: true });
                     }
+                    b.latest = Some(result);
+                    b.check_message()
                 }
                 Ok(Completed::Switched(selection, tools)) => {
+                    b.latest = None;
                     b.selection = *selection;
                     b.tools_ready = tools;
                     b.damaged = false;

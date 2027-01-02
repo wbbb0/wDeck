@@ -59,6 +59,15 @@ fn armada_update_center_local_and_online_requests_share_only_their_own_workers()
     // The test must not need an Armada service or a live remote.
     assert!(core.updater.system.begin(Request::Check));
     let system_id = core.updater.system.generation;
+    core.updater.job_error = "old confirmation".into();
+    core.updater.expected = Some("active".into());
+    core.check_updates(&Screen::Armada);
+    assert_eq!(core.updater.job_error, "old confirmation");
+    core.updater.expected = None;
+    core.check_updates(&Screen::Armada);
+    assert!(core.updater.job_error.is_empty());
+    core.updater.observe_job(0, Err("old poll".into()), false);
+    assert_eq!(core.updater.job_error, "old poll");
     assert!(core.can_refresh_updates(&Screen::Components));
     assert!(!core.shortcut_supported());
     core.probe_updates(&Screen::Components);
@@ -70,6 +79,7 @@ fn armada_update_center_local_and_online_requests_share_only_their_own_workers()
         core.refresh_update_screen(&Screen::Hub);
     }
     assert!(core.update_checking());
+    assert!(core.updater.job_error.is_empty());
     assert_eq!(core.updater.client.retry, Some(Request::Check));
     let stop = Instant::now() + Duration::from_secs(5);
     while core.updater.client.busy() {
@@ -529,6 +539,24 @@ fn stale_route_key_cannot_rebind_another_local_snapshot() {
         assert!(c.system.key.is_empty());
         assert!(c.prefs.system.is_some());
     }
+}
+
+#[test]
+fn a_missed_boot_is_rechecked_without_replaying_the_persistent_receipt() {
+    let (mut c, _) = install_fixture();
+    let mut notice = None;
+    c.prefs.deployment = Some("target".into());
+    c.system.local.as_mut().unwrap().pending = Some("other".into());
+    assert!(!c.review_deployment(&mut notice));
+    assert!(c.unverified_deployment() && !c.job_error.is_empty());
+    c.system.local.as_mut().unwrap().pending = None;
+    assert!(c.review_deployment(&mut notice));
+    assert!(c.prefs.deployment.is_none() && c.missed_boot.is_some());
+    assert!(!c.review_deployment(&mut notice));
+    assert!(!c.job_error.is_empty() && notice.is_none());
+    c.system.local.as_mut().unwrap().digest = "target".into();
+    assert!(!c.review_deployment(&mut notice));
+    assert!(c.missed_boot.is_none() && c.job_error.is_empty() && notice.is_none());
 }
 
 #[test]

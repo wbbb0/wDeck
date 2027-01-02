@@ -17,6 +17,13 @@ impl Core {
             u.banana.check(false);
         }
         if matches!(screen, Screen::Hub | Screen::Armada) {
+            if u.armada_supported()
+                && !u.active()
+                && !u.unverified_deployment()
+                && u.missed_boot.is_none()
+            {
+                u.job_error.clear();
+            }
             u.os_probe(Request::Check);
         }
         if matches!(screen, Screen::Hub | Screen::Steam) {

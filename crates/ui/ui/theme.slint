@@ -98,7 +98,7 @@ export enum HomeEntry { applications, featured, library, favorites }
 export struct EntryBounds { x: length, y: length, width: length, height: length, visible: bool, }
 export struct LaunchBounds { x: float, y: float, width: float, height: float, visible: bool, }
 export enum HintTone { normal, primary, warning, danger }
-export struct Hint { key: string, label: string, action: string, tone: HintTone, disabled: bool, priority: bool, }
+export struct Hint { key: string, kind: string, label: string, action: string, tone: HintTone, disabled: bool, priority: bool, }
 export struct Line {
     title-tail: string, compact-value: string, compact-kind: string,
     phased: bool, pinned: bool,

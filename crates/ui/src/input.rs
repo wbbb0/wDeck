@@ -1099,9 +1099,10 @@ mod tests {
         let detail = ControlActions::new(&action.details("audio"), false);
         assert!(detail.details && !detail.action);
 
-        let field = Field::new("wifi", "Wi-Fi").details("network");
+        let mut field = Field::new("wifi", "Wi-Fi").details("network");
+        field.control = Control::Read;
         let read_only = ControlActions::new(&field, false);
-        assert!(read_only.details && !read_only.toggle);
+        assert!(read_only.details && !read_only.toggle && !read_only.action);
         let mut field = field.toggle(true);
         let available = ControlActions::new(&field, false);
         assert!(available.details && available.toggle);

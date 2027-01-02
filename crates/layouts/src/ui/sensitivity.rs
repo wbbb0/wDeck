@@ -2,33 +2,27 @@ use super::*;
 use crate::speed::{Speed, DEFAULT};
 
 impl Layouts {
-    pub fn open_sensitivity(&mut self, db: &Connection) -> Result<LayoutEffect> {
-        let mut effect = self.suspend();
-        self.owner = None;
-        self.view = View::SystemSpeed;
-        effect.page = self.publish(db, false)?.page;
-        Ok(effect)
-    }
     fn speed_target(&self) -> Result<&str> {
         match &self.view {
-            View::Sensitivity(Some(id)) => Ok(id),
-            View::SystemSpeed | View::Sensitivity(None) => Ok(""),
+            View::Sensitivity(id) => Ok(id),
+            View::Library => Ok(""),
             _ => Err(LayoutError::Changed),
         }
     }
     pub(super) fn speed_page(&self, db: &Connection) -> Result<Model> {
+        let mut m = Model::page("layout.speed", "预设摇杆鼠标灵敏度");
+        self.add_speed(db, &mut m)?;
+        Ok(m)
+    }
+    pub(super) fn add_speed(&self, db: &Connection, m: &mut Model) -> Result<()> {
         let id = self.speed_target()?;
         let global = Speed::global(db)?;
-        let custom = Speed::load(db, id)?;
+        let custom = if id.is_empty() {
+            None
+        } else {
+            Speed::load(db, id)?
+        };
         let speed = custom.unwrap_or(global);
-        let mut m = Model::page(
-            "layout.speed",
-            if id.is_empty() {
-                "全局摇杆鼠标灵敏度"
-            } else {
-                "预设摇杆鼠标灵敏度"
-            },
-        );
         if !id.is_empty() {
             m.add(
                 Field::new("mouse.inherit", "跟随全局")
@@ -45,16 +39,15 @@ impl Layouts {
             linked = linked.note(format!("联动后均为 {} px/s", speed.left));
         }
         m.add(linked, Action::Speed);
+        let previous = self
+            .active
+            .as_ref()
+            .filter(|model| model.page.id == m.page.id);
         let range = |key: &str, title: &str, v: i32, reset: i32| {
             // Legacy layouts allow arbitrary integer speeds, including 1–49.
-            let fine = self
-                .active
-                .as_ref()
-                .filter(|m| m.page.id == "layout.speed")
-                .and_then(|m| m.page.field(key))
-                .is_some_and(|f| {
-                    matches!(f.control, wdeck_protocol::Control::Range { step: 1, .. })
-                });
+            let fine = previous.and_then(|m| m.page.field(key)).is_some_and(|f| {
+                matches!(f.control, wdeck_protocol::Control::Range { step: 1, .. })
+            });
             let step = if !fine && v % 50 == 0 && reset % 50 == 0 {
                 50
             } else {
@@ -94,7 +87,7 @@ impl Layouts {
                 Action::Speed,
             );
         }
-        Ok(m)
+        Ok(())
     }
     pub(super) fn change_speed(&self, db: &Connection, key: &str, value: &str) -> Result<()> {
         let id = self.speed_target()?;

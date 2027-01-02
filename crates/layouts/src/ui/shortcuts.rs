@@ -1,6 +1,5 @@
 use super::*;
 use wdeck_input::{valid_application_id, SystemAction};
-use wdeck_protocol::{DeviceMap, Emphasis, MapItem};
 
 const PAGE_SIZE: usize = 48;
 
@@ -67,7 +66,7 @@ impl Applications {
 
 impl Layouts {
     pub fn needs_application_catalog(&self) -> bool {
-        self.applications.rows.is_empty() && matches!(self.view, View::Closed | View::SystemSpeed)
+        self.applications.rows.is_empty() && matches!(self.view, View::Closed)
     }
 
     pub fn refresh_applications(
@@ -81,6 +80,13 @@ impl Layouts {
                 continue;
             }
             next.positions.insert(id.clone(), next.rows.len());
+            // One application can appear on many keys across all 98 previews.
+            // Limit the display title, retaining the complete ID for authority.
+            let mut title = title;
+            if let Some((end, _)) = title.char_indices().nth(100) {
+                title.truncate(end);
+                title.push('…');
+            }
             next.rows.push((id, title));
         }
         if self.applications.rows == next.rows {
@@ -107,9 +113,7 @@ impl Layouts {
                 | View::DirectionTarget(_)
                 | View::Binding(..)
                 | View::Effective
-                | View::Preset(_)
-                | View::ShortcutKey(_)
-                | View::Conflict(..)
+                | View::Library
                 | View::Custom(..)
                 | View::Reset(_)
         ) {
@@ -228,219 +232,6 @@ impl Layouts {
             return Err(error);
         }
         Ok(())
-    }
-
-    pub(super) fn shortcut_page(&self, draft: &Draft, stale: bool) -> Result<Model> {
-        let mut model = Model::page("layout.shortcuts", &draft.title);
-        model.page.note = "适用于内置应用和所有布局。各布局的单独设置优先。".into();
-        let effective = draft.effective()?;
-        self.note_direction_conflict(&mut model.page, &effective);
-        for &button in Button::ALL {
-            if !draft.lower.fn_bindings.contains_key(&button)
-                && !draft.patch.fn_bindings.contains_key(&button)
-            {
-                continue;
-            }
-            let binding = effective.fn_bindings.get(&button);
-            let note = if !self.has_editable_button(button) {
-                "此机型不可用"
-            } else if draft.patch.fn_bindings.contains_key(&button) {
-                "自定义"
-            } else {
-                "系统默认"
-            };
-            model.add(
-                Field::new(format!("layout.shortcut.{button:?}"), self.combo(button))
-                    .value(binding.map_or_else(|| "沿用基础层".into(), |b| self.describe(b)))
-                    .note(note)
-                    .action(),
-                Action::Open(View::Binding(
-                    BindingSource::Button(button),
-                    BindingTab::System,
-                )),
-            );
-        }
-        model.button(
-            "layout.shortcut.add",
-            "在机身图上选键",
-            Action::Open(View::ShortcutKey(None)),
-        );
-        if !draft.patch.fn_bindings.is_empty() {
-            model.button(
-                "layout.shortcut.reset",
-                "恢复全部出厂设置",
-                Action::ResetShortcuts,
-            );
-        }
-        if stale {
-            model.page.error = "系统快捷键已变化，当前草稿无法覆盖新设置".into();
-        }
-        model.add(
-            Field::new("layout.save", "保存")
-                .confirm(Emphasis::Primary)
-                .off(stale),
-            Action::Save,
-        );
-        Ok(model)
-    }
-
-    fn combo(&self, button: Button) -> String {
-        format!("Fn + {}", self.device_button_name(button))
-    }
-
-    pub(super) fn key_page(&self, from: Option<Button>) -> Result<Model> {
-        let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let effective = draft.effective()?;
-        let title = from.map_or_else(
-            || "选择按键".into(),
-            |key| format!("更改 {} 的按键", self.combo(key)),
-        );
-        let mut model = Model::page("layout.shortcut.key", title);
-        let mut items = Vec::new();
-        for button in self
-            .editable_buttons()
-            .filter(|button| button.shortcut_key())
-        {
-            let key = format!("layout.button.{button:?}");
-            let value = effective
-                .fn_bindings
-                .get(&button)
-                .map_or_else(|| "未分配".into(), |b| self.describe(b));
-            model.add(
-                Field::new(&key, self.device_button_name(button))
-                    .value(value)
-                    .action(),
-                Action::SelectKey(from, button),
-            );
-            items.push(MapItem {
-                key,
-                ..Default::default()
-            });
-        }
-        if items.is_empty() {
-            model.page.note = "当前手柄没有可选按键".into();
-        } else {
-            model.page.device_map = Some(DeviceMap {
-                device: self.device,
-                fn_layer: true,
-                items,
-            });
-        }
-        Ok(model)
-    }
-
-    pub(super) fn select_key(&mut self, from: Option<Button>, to: Button) -> Result<()> {
-        let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        if !self.has_editable_button(to) || !to.shortcut_key() {
-            return Err(LayoutError::Changed);
-        }
-        if let Some(from) = from.filter(|key| *key != to) {
-            if draft.effective()?.fn_bindings.contains_key(&to) {
-                self.view = View::Conflict(from, to);
-            } else {
-                self.move_shortcut(from, to, false)?;
-            }
-        } else {
-            self.view = View::Binding(BindingSource::Button(to), BindingTab::System);
-        }
-        Ok(())
-    }
-
-    pub(super) fn conflict_page(&self, from: Button, to: Button) -> Result<Model> {
-        let current = self
-            .draft
-            .as_ref()
-            .ok_or(LayoutError::Changed)?
-            .effective()?;
-        let mut model = Model::menu("layout.shortcut.conflict", "按键已占用");
-        let mut values = Vec::new();
-        for button in [from, to] {
-            let binding = current
-                .fn_bindings
-                .get(&button)
-                .ok_or(LayoutError::Changed)?;
-            values.push(format!(
-                "{} · {}",
-                self.combo(button),
-                self.describe(binding)
-            ));
-        }
-        model.page.note = values.join("\n");
-        model.button(
-            "layout.shortcut.swap",
-            "交换两个快捷键",
-            Action::Move(from, to, true),
-        );
-        model.button(
-            "layout.shortcut.replace",
-            format!("替换 {}", self.combo(to)),
-            Action::Move(from, to, false),
-        );
-        Ok(model)
-    }
-
-    pub(super) fn move_shortcut(&mut self, from: Button, to: Button, swap: bool) -> Result<()> {
-        if !self.has_editable_button(to) || !to.shortcut_key() {
-            return Err(LayoutError::Changed);
-        }
-        self.change_patch(|patch, effective, lower, _| {
-            let previous = if swap {
-                effective.fn_bindings.get(&to).cloned()
-            } else {
-                None
-            };
-            set_binding(patch, lower, true, from, previous);
-            set_binding(
-                patch,
-                lower,
-                true,
-                to,
-                effective.fn_bindings.get(&from).cloned(),
-            );
-        })?;
-        self.view = View::Editor;
-        Ok(())
-    }
-
-    pub(super) fn shortcut_binding(&self, draft: &Draft, button: Button) -> Result<Model> {
-        let current = draft.effective()?;
-        let source = BindingSource::Button(button);
-        let binding = current.fn_bindings.get(&button);
-        let mut model = Model::page("layout.binding", self.combo(button));
-        model.page.note = binding.map_or_else(|| "沿用基础层".into(), |b| self.describe(b));
-        if binding.is_some() {
-            model.button(
-                "layout.shortcut.move",
-                "更改按键",
-                Action::Open(View::ShortcutKey(Some(button))),
-            );
-        }
-        if self.has_editable_button(button) {
-            model.button(
-                "layout.binding.inherit",
-                "沿用基础层",
-                Action::Binding(source, None),
-            );
-            model.button(
-                "layout.binding.disable",
-                "显式禁用",
-                Action::Binding(source, Some(Binding::Disabled)),
-            );
-        }
-        if draft.patch.fn_bindings.contains_key(&button) {
-            model.button(
-                "layout.shortcut.restore",
-                "恢复默认",
-                Action::Follow(button),
-            );
-        }
-        for (index, field) in model.page.fields.iter_mut().enumerate() {
-            field.inline = index > 0;
-        }
-        if self.has_editable_button(button) {
-            restricted_targets(&mut model, source, binding);
-        }
-        Ok(model)
     }
 }
 

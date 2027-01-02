@@ -7,67 +7,27 @@ impl Layouts {
         let mut model = match &self.view {
             View::Closed => return Ok(LayoutEffect::default()),
             View::Main => self.main_page(db)?,
-            View::SystemSpeed | View::Sensitivity(_) => self.speed_page(db)?,
+            View::Sensitivity(_) => self.speed_page(db)?,
             View::Launch => self.launch_page(db)?,
             View::NewLayout => self.creation_page(db)?,
             View::Effective => self.effective_page(db)?,
             View::Library => self.library_page(db)?,
-            View::Preset(id) => self.preset_page(db, id)?,
-            View::Copy(id) | View::Rename(id) => {
-                let name = if id == store::VN_EXAMPLE_ID {
-                    store::VN_EXAMPLE_NAME.to_owned()
-                } else {
-                    store::resolve(db, id)?.1
-                };
-                let copy = matches!(self.view, View::Copy(_));
-                let mut model = Model::page(
-                    "layout.name",
-                    if copy {
-                        "复制布局"
-                    } else {
-                        "重命名布局"
-                    },
-                );
+            View::More(id) => self.more_page(db, id)?,
+            View::Rename(id) => {
+                let mut model = Model::page("layout.name", "重命名预设");
                 model.page.style = Style::Dialog;
-                if copy {
-                    model.page.note = if id == store::VN_EXAMPLE_ID {
-                        "创建可编辑副本，继承桌面键鼠并预填阅读映射。".into()
-                    } else {
-                        format!("从 {name} 继承。未修改的项目会随来源布局更新。")
-                    };
-                    model.add(
-                        Field::new("layout.name", "新布局名称")
-                            .edit(64)
-                            .keep_edit()
-                            .primary(),
-                        Action::Copy(id.clone()),
-                    );
-                } else {
-                    model.add(
-                        Field::new("layout.name", "布局名称")
-                            .value(name)
-                            .edit(64)
-                            .keep_edit()
-                            .primary(),
-                        Action::Rename(id.clone()),
-                    );
-                }
-                model
-            }
-            View::Delete(id) => {
-                let (_, name) = store::resolve(db, id)?;
-                let mut model = Model::page("layout.delete", "删除自定义布局");
-                model.page.style = Style::Confirm;
-                model.page.note = format!("删除 {name}？");
                 model.add(
-                    Field::new("layout.delete", "确认删除").confirm(Emphasis::Danger),
-                    Action::Delete(id.clone()),
+                    Field::new("layout.name", "预设名称")
+                        .value(store::row(db, id)?.name)
+                        .edit(64)
+                        .keep_edit()
+                        .primary(),
+                    Action::Rename(id.clone()),
                 );
                 model
             }
+            View::Delete(id) => self.delete_page(db, id)?,
             View::Editor => self.editor_page(db)?,
-            View::ShortcutKey(from) => self.key_page(*from)?,
-            View::Conflict(from, to) => self.conflict_page(*from, *to)?,
             View::Applications(picker) => self.application_page(picker),
             View::EditorOptions => self.editor_options()?,
             View::Directions => self.directions_page()?,
@@ -88,6 +48,9 @@ impl Layouts {
             View::Test(device) => self.test_page(*device)?,
             View::Calibration(device, axis) => self.calibration_page(*device, *axis)?,
         };
+        if matches!(self.view, View::Library) {
+            self.selected = None;
+        }
         // A direction editor can replace the original sheet underneath a menu.
         // Return to the opener even when both editors share the same page id.
         if self
@@ -106,24 +69,19 @@ impl Layouts {
         if matches!(
             self.view,
             View::Launch
+                | View::Delete(_)
                 | View::Reset(_)
                 | View::ConfirmCustom(_)
                 | View::ConfirmXboxArrows(_)
                 | View::ConfirmPointerEdit(..)
         ) {
             model.add(Field::new("layout.back", "取消").cancel(), Action::Back);
-        } else if model.page.style == Style::Menu
-            || matches!(self.view, View::Library | View::ShortcutKey(_))
-            || (matches!(self.view, View::Editor)
-                && self
-                    .draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.target == EditTarget::Shortcuts))
-        {
+        } else if model.page.style == Style::Menu {
             model.add(Field::new("layout.back", "返回").cancel(), Action::Back);
         } else if matches!(
             self.view,
-            View::Binding(..)
+            View::Library
+                | View::Binding(..)
                 | View::Stick(_)
                 | View::EditorOptions
                 | View::Directions
@@ -141,7 +99,7 @@ impl Layouts {
                 Field::new("layout.back", label).cancel().show_hint(false),
                 Action::Back,
             );
-        } else if !matches!(self.view, View::SystemSpeed | View::Sensitivity(_)) {
+        } else if !matches!(self.view, View::Sensitivity(_)) {
             model.button("layout.back", "返回", Action::Back);
         }
         if !live {
@@ -163,8 +121,13 @@ impl Layouts {
         // share a generation. Nothing parked here is a draft or a permit.
         let previous = self.text_editor.take();
         let target = match (&self.view, &self.draft) {
-            (View::NewLayout, _) => TextTarget::Create(self.base.clone()),
-            (View::Copy(id), _) => TextTarget::Copy(id.clone()),
+            (
+                View::EditorOptions,
+                Some(Draft {
+                    target: EditTarget::New(id),
+                    ..
+                }),
+            ) => TextTarget::DraftName(id.clone()),
             (View::Rename(id), _) => TextTarget::Rename(id.clone()),
             (View::Binding(source, _), Some(draft)) => {
                 TextTarget::Binding(draft.target.clone(), *source, draft.fn_layer)
@@ -193,9 +156,16 @@ impl Layouts {
     fn launch_page(&self, db: &Connection) -> Result<Model> {
         let mut m = Model::page("layout.launch", "选择游戏按键布局");
         m.page.style = Style::Dialog;
-        let mut names = vec![format!("跟随默认 · {}", self.name(db, None)?)];
+        let mut names = vec![format!(
+            "跟随默认 · {}",
+            store::resolve(
+                db,
+                &store::assigned_id(db, None)?.ok_or(LayoutError::Changed)?
+            )?
+            .1
+        )];
         let mut ids = vec![None];
-        let mut available = store::library(db, self.allow_virtual_gamepad, self.native, false)?;
+        let mut available = store::library(db, self.allow_virtual_gamepad, self.native)?;
         available.sort_by_key(|layout| layout.id != store::XBOX_ID);
         for layout in available {
             names.push(layout.name);
@@ -235,7 +205,7 @@ impl Layouts {
         m.page.style = Style::Dialog;
         let mut names = Vec::new();
         let mut ids = Vec::new();
-        for layout in store::library(db, false, self.native, true)? {
+        for layout in store::library(db, self.allow_virtual_gamepad, self.native)? {
             names.push(layout.name);
             ids.push(layout.id);
         }
@@ -250,7 +220,6 @@ impl Layouts {
         m.add(
             Field::new("layout.name", "输入新名称并编辑")
                 .edit(64)
-                .keep_edit()
                 .primary(),
             Action::NewName,
         );
@@ -258,42 +227,22 @@ impl Layouts {
     }
 
     fn main_page(&self, db: &Connection) -> Result<Model> {
-        let game = self.owner.is_some();
-        let title = if game {
-            "游戏按键布局"
-        } else {
-            "按键布局管理"
-        };
-        let mut model = Model::page("layout.main", title);
-        let current = store::assigned_id(db, self.owner.as_deref())?;
-        let selected_xbox = self
-            .owner
-            .as_deref()
-            .map(|owner| self.selected_xbox(db, owner))
-            .transpose()?
-            .unwrap_or(false);
+        let owner = self.owner.as_deref().ok_or(LayoutError::Changed)?;
+        let mut model = Model::page("layout.main", "游戏按键布局");
+        let current = store::assigned_id(db, Some(owner))?;
+        let selected_xbox = self.selected_xbox(db, owner)?;
         let effective = match self.summary(db, self.owner.as_deref()) {
             Ok(layout) => Some(layout),
             Err(_) if selected_xbox => None,
             Err(error) => return Err(error),
         };
-        let mut available =
-            store::library(db, self.allow_virtual_gamepad, self.native && game, false)?;
+        let mut available = store::library(db, self.allow_virtual_gamepad, self.native)?;
         available.sort_by_key(|layout| layout.id != store::XBOX_ID);
-        let mut names = Vec::new();
-        let mut ids = Vec::new();
-        if game {
-            names.push("跟随默认布局".into());
-            ids.push(None);
-            if self.native
-                && self
-                    .owner
-                    .as_deref()
-                    .is_some_and(|owner| store::xbox::has_game_override(db, owner).unwrap_or(false))
-            {
-                names.push(store::xbox::GAME_XBOX_NAME.into());
-                ids.push(Some(store::xbox::GAME_XBOX_ID.into()));
-            }
+        let mut names = vec!["跟随默认布局".into()];
+        let mut ids = vec![None];
+        if self.native && store::xbox::has_game_override(db, owner)? {
+            names.push(store::xbox::GAME_XBOX_NAME.into());
+            ids.push(Some(store::xbox::GAME_XBOX_ID.into()));
         }
         for layout in available {
             ids.push(Some(layout.id));
@@ -308,10 +257,9 @@ impl Layouts {
             ids.len() - 1
         };
         let xbox = selected_xbox;
-        let run = self.owner.as_deref().and_then(|owner| self.xbox_run(owner));
+        let run = self.xbox_run(owner);
         model.add(
-            Field::new("layout.assign", if game { "关联布局" } else { "默认布局" })
-                .choice(names, selected),
+            Field::new("layout.assign", "关联布局").choice(names, selected),
             Action::Association(ids),
         );
         let Some(effective) = effective else {
@@ -323,26 +271,17 @@ impl Layouts {
             model.page.note = "仅向已核验的前台游戏输出。切回后请松开按键并让摇杆回中。".into();
         }
         model.add(
-            Field::new(
-                "layout.effective",
-                if game {
-                    "游戏内映射"
-                } else {
-                    "外部窗口默认映射"
-                },
-            )
-            .value(effective.name)
-            .note(effective.detail)
-            .action(),
+            Field::new("layout.effective", "游戏内映射")
+                .value(effective.name)
+                .note(effective.detail)
+                .action(),
             Action::Open(View::Effective),
         );
-        if let Some(owner) = self.owner.clone() {
-            model.button(
-                "layout.owner_edit",
-                "编辑游戏覆盖",
-                Action::Edit(EditTarget::Owner(owner)),
-            );
-        }
+        model.button(
+            "layout.owner_edit",
+            "编辑游戏覆盖",
+            Action::Edit(EditTarget::Owner(owner.to_owned())),
+        );
         model.add(
             Field::new("layout.temporary_edit", "编辑本次覆盖")
                 .action()
@@ -352,12 +291,12 @@ impl Layouts {
                 } else {
                     ""
                 }),
-            Action::Edit(EditTarget::Temporary(self.owner.clone())),
+            Action::Edit(EditTarget::Temporary(owner.to_owned())),
         );
         let temporary = if xbox {
             run.is_some_and(|run| self.xbox_temporary.contains_key(&run))
         } else {
-            self.temporary.contains_key(&self.owner)
+            self.temporary.contains_key(owner)
         };
         if temporary {
             model.button(
@@ -367,18 +306,6 @@ impl Layouts {
             );
         }
         model.button("layout.library", "预设库", Action::Open(View::Library));
-        if !game {
-            model.button(
-                "layout.shortcuts",
-                "系统快捷键",
-                Action::Edit(EditTarget::Shortcuts),
-            );
-        }
-        model.button(
-            "layout.speed",
-            "全局摇杆鼠标灵敏度",
-            Action::Open(View::Sensitivity(None)),
-        );
         model.button(
             "layout.devices",
             "按键测试与校准",
@@ -493,199 +420,6 @@ impl Layouts {
                     .note(origin)
                     .readonly(),
             );
-        }
-        Ok(model)
-    }
-
-    fn library_page(&self, db: &Connection) -> Result<Model> {
-        let mut model = Model::page("layout.library", "预设库");
-        let layouts = store::library(db, self.allow_virtual_gamepad, self.native, true)?;
-        let names: BTreeMap<_, _> = layouts
-            .iter()
-            .map(|layout| (layout.id.clone(), layout.name.clone()))
-            .collect();
-        for layout in layouts {
-            let detail = if layout.id == store::VN_EXAMPLE_ID {
-                "复制后可编辑 · X/Y 滚轮 · 左摇杆精细移动".into()
-            } else if let Some(base) = layout.base.as_ref() {
-                format!("继承自 {}", names.get(base).map_or(base, |name| name))
-            } else if layout.mode == OutputMode::MappedXbox {
-                "内置 · Xbox 同键输出".into()
-            } else if layout.mode == OutputMode::Gamepad {
-                "内置 · 手柄输出".into()
-            } else {
-                "内置 · 键鼠输出".into()
-            };
-            model.add(
-                Field::new(format!("layout.preset.{}", layout.id), layout.name)
-                    .note(detail)
-                    .action(),
-                Action::Open(View::Preset(layout.id)),
-            );
-        }
-        model.add(
-            Field::new("layout.new", "新增预设").confirm(Emphasis::Primary),
-            Action::Open(View::NewLayout),
-        );
-        model.page = model.page.editable_list(true);
-        Ok(model)
-    }
-
-    fn preset_page(&self, db: &Connection, id: &str) -> Result<Model> {
-        let example = id == store::VN_EXAMPLE_ID;
-        let builtin = matches!(id, store::DESKTOP_ID | store::GAMEPAD_ID | store::XBOX_ID);
-        let (mut preset, name, comparison) = if builtin {
-            let (preset, name) = store::resolve(db, id)?;
-            (preset, name, None)
-        } else {
-            let (name, base, patch) = if example {
-                (
-                    store::VN_EXAMPLE_NAME.into(),
-                    store::DESKTOP_ID.into(),
-                    store::vn_example(),
-                )
-            } else {
-                let row = store::row(db, id)?;
-                (row.name, row.base, row.patch)
-            };
-            let (lower, base) = store::resolve(db, &base)?;
-            (
-                lower.clone().apply(&patch)?,
-                name,
-                Some((lower, base, patch)),
-            )
-        };
-        if !example && !builtin {
-            crate::speed::Speed::resolve(db, id)?.apply(&mut preset.value);
-        }
-        let mut model = Model::page("layout.preset", name);
-        if !example && !builtin && preset.mode.game_mappings() {
-            model.button(
-                "layout.speed",
-                "摇杆鼠标灵敏度",
-                Action::Open(View::Sensitivity(Some(id.into()))),
-            );
-        }
-        if let Some((_, base, patch)) = &comparison {
-            model.page.note = format!("继承 {base} · {} 项覆盖", patch.len());
-        }
-        if !preset.directions.is_empty() {
-            self.note_direction_conflict(&mut model.page, &preset);
-        }
-        model.page.push(
-            Field::new("layout.preview.directions", "方向指令")
-                .value(directions::summary(&preset.directions))
-                .readonly(),
-        );
-        model.page.push(
-            Field::new("layout.mode", "输出方式")
-                .value(mode_name(&preset))
-                .readonly(),
-        );
-        model.button(
-            "layout.copy",
-            if example {
-                "复制为我的布局"
-            } else {
-                "复制并继承"
-            },
-            Action::Open(View::Copy(id.to_owned())),
-        );
-        if !example && !builtin {
-            if preset.mode.game_mappings() || self.allow_virtual_gamepad {
-                model.button(
-                    "layout.edit",
-                    "编辑",
-                    Action::Edit(EditTarget::Named(id.to_owned())),
-                );
-            }
-            model.button(
-                "layout.rename",
-                "重命名",
-                Action::Open(View::Rename(id.to_owned())),
-            );
-            model.add(
-                Field::new("layout.delete", "删除").action().danger(),
-                Action::Open(View::Delete(id.to_owned())),
-            );
-        }
-        let defaults = [
-            Button::South,
-            Button::East,
-            Button::LeftShoulder,
-            Button::LeftTrigger,
-        ];
-        for button in self.editable_buttons() {
-            let mut field = Field::new(
-                format!("layout.preview.{button:?}"),
-                self.device_button_name(button),
-            )
-            .value(button_value(self, self.system_keys(), &preset, button))
-            .readonly();
-            let show_default = defaults.contains(&button)
-                || self.system_keys().direction_button() == Some(button)
-                || self.system_keys().default_action(button, None).is_some()
-                || matches!(
-                    preset.bindings.get(&button),
-                    Some(Binding::System {
-                        action: SystemAction::Screenshot
-                    })
-                );
-            if let Some((lower, _, patch)) = &comparison {
-                let base_override = patch.bindings.contains_key(&button);
-                let layer_override = patch.overrides_fn(button);
-                let modifier = preset.fn_button == Some(button);
-                if !base_override
-                    && !layer_override
-                    && !modifier
-                    && !preset.fn_bindings.contains_key(&button)
-                    && !show_default
-                {
-                    continue;
-                }
-                field = field.note(difference(
-                    base_override || layer_override || (modifier && patch.fn_button.is_some()),
-                    || button_value(self, self.system_keys(), lower, button),
-                ));
-            } else if !show_default
-                && preset.fn_button != Some(button)
-                && !preset.fn_bindings.contains_key(&button)
-            {
-                continue;
-            }
-            model.page.push(field);
-        }
-        if let Some((lower, _, patch)) = comparison {
-            for (key, label, value, inherited, patched) in [
-                (
-                    "left",
-                    "左摇杆",
-                    stick_value_with_fn(&preset, false),
-                    stick_value_with_fn(&lower, false),
-                    patch.changes_stick(false, false) || patch.changes_stick(false, true),
-                ),
-                (
-                    "right",
-                    "右摇杆",
-                    stick_value_with_fn(&preset, true),
-                    stick_value_with_fn(&lower, true),
-                    patch.changes_stick(true, false) || patch.changes_stick(true, true),
-                ),
-                (
-                    "triggers",
-                    "扳机阈值",
-                    trigger_value(preset.triggers),
-                    trigger_value(lower.triggers),
-                    patch.triggers.is_some(),
-                ),
-            ] {
-                model.page.push(
-                    Field::new(format!("layout.preview.{key}"), label)
-                        .value(value)
-                        .note(difference(patched, || inherited))
-                        .readonly(),
-                );
-            }
         }
         Ok(model)
     }
@@ -869,7 +603,7 @@ pub(super) fn difference(patched: bool, inherited: impl FnOnce() -> String) -> S
     }
 }
 
-fn mode_name(preset: &Preset) -> &'static str {
+pub(super) fn mode_name(preset: &Preset) -> &'static str {
     match preset.mode {
         OutputMode::MappedXbox if preset.xbox_identity() => "Xbox 同键输出",
         OutputMode::MappedXbox => "Xbox 自定义映射",
@@ -878,13 +612,17 @@ fn mode_name(preset: &Preset) -> &'static str {
     }
 }
 
-pub(super) fn stick_value(stick: StickConfig) -> String {
+pub(super) fn stick_summary(stick: StickConfig) -> String {
     let mode = stick_name(stick.mode);
-    let mut value = match stick.mode {
+    match stick.mode {
         StickMode::Mouse => format!("{mode} · {} px/s", stick.speed),
         StickMode::Scroll => format!("{mode} · {} 格/秒", stick.speed),
         _ => mode.into(),
-    };
+    }
+}
+
+pub(super) fn stick_value(stick: StickConfig) -> String {
+    let mut value = stick_summary(stick);
     if stick.mode != StickMode::Disabled {
         value.push_str(&format!(" · 曲线 {}", stick.exponent));
     }

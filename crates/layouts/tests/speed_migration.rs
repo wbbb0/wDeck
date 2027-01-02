@@ -109,7 +109,7 @@ fn legacy_speeds_follow_the_ancestor_chain_without_changing_stick_shape() {
         assert_eq!(layout.right_stick, mouse(647.0, 0.19));
     }
     let mut ui = Layouts::default();
-    let page = ui.open_sensitivity(&db).unwrap().page.unwrap();
+    let page = ui.open(&db, None).unwrap().page.unwrap();
     ui.edit(&db, page.revision, "mouse.left", "1550").unwrap();
     assert_eq!(
         activate(&db, "default-speed").left_stick,
@@ -156,12 +156,12 @@ fn following_global_does_not_migrate_again_and_legacy_owner_json_is_preserved() 
         mouse(250.0, 0.27)
     );
     let mut ui = Layouts::default();
-    let page = ui.open_sensitivity(&db).unwrap().page.unwrap();
+    let page = ui.open(&db, None).unwrap().page.unwrap();
     edit(&mut ui, &db, page, "mouse.left", "1550");
     ui.back(&db).unwrap();
     let page = ui.open(&db, None).unwrap().page.unwrap();
-    let page = edit(&mut ui, &db, page, "layout.library", "");
     let page = edit(&mut ui, &db, page, "layout.preset.custom", "");
+    let page = edit(&mut ui, &db, page, "layout.options", "");
     let page = edit(&mut ui, &db, page, "layout.speed", "");
     edit(&mut ui, &db, page, "mouse.inherit", "true");
 

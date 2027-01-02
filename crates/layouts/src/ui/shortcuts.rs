@@ -248,20 +248,12 @@ pub(super) fn restricted_targets(
     source: BindingSource,
     current: Option<&Binding>,
 ) {
-    let action = SystemAction::ToggleKeyboard;
-    let binding = Binding::System { action };
-    model.add(
-        Field::new(
-            "layout.binding.system.ToggleKeyboard",
-            views::system_name(action),
-        )
-        .value(if current == Some(&binding) {
-            "selected"
-        } else {
-            ""
-        })
-        .action(),
-        Action::Binding(source, Some(binding)),
+    editor::system_targets(
+        model,
+        current,
+        &[&[SystemAction::ToggleKeyboard, SystemAction::RemoteInput]],
+        views::system_name,
+        |binding| Action::Binding(source, Some(binding)),
     );
     application_target(model, PickerSource::Mapping(source), current);
 }

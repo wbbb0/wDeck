@@ -44,6 +44,29 @@ pub enum HudDock {
     BottomRight,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteBadgeState {
+    Waiting,
+    Connected,
+    Active,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteBadge {
+    pub service: u64,
+    pub state: RemoteBadgeState,
+    pub dock: HudDock,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BadgeView {
+    pub badge: RemoteBadge,
+    pub ticket: u64,
+    pub keyboard: Option<KeyboardEdge>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HudItem {

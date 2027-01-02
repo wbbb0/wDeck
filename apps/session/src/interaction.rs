@@ -152,6 +152,14 @@ impl Core {
                 }
                 return Ok(());
             }
+            Command::BadgePresented {
+                service,
+                ticket,
+                visible,
+            } => {
+                self.badge_presented(r, epoch, service, ticket, visible);
+                return Ok(());
+            }
             Command::FramePrepared(target) => return self.frame_prepared(r, epoch, target),
             Command::FrameReady(frame) => return self.frame_ready(r, epoch, msg.generation, frame),
             Command::FrameFailed { target, content } => {

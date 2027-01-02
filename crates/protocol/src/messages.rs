@@ -176,6 +176,11 @@ pub enum Command {
     },
     FramePrepared(FrameTarget),
     FrameReady(Frame),
+    BadgePresented {
+        service: u64,
+        ticket: u64,
+        visible: bool,
+    },
     FrameFailed {
         target: FrameTarget,
         content: Option<u64>,
@@ -518,6 +523,7 @@ pub enum Event {
     },
     Preview(crate::PreviewState),
     Hud(Option<Box<crate::HudView>>),
+    RemoteBadge(Option<crate::BadgeView>),
     DirectionHint(Option<DirectionHint>),
     /// The matching close must be applied on the window event loop before
     /// blanking. This does not transfer focus or suspend frame presentation.

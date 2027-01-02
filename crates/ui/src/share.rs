@@ -369,7 +369,7 @@ impl Share {
         )
         .style(Style::Confirm)
         .note(if self.view.note.is_empty() {
-            "手机或电脑扫码打开，返回后本次地址失效"
+            "手机或电脑扫码打开，返回后停止共享"
         } else {
             &self.view.note
         });

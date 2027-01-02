@@ -1,9 +1,9 @@
+use super::lan::{self, headers, parse, Endpoint};
 use super::*;
 use std::{
     collections::HashMap,
     io::{self, BufRead, BufReader, SeekFrom},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::unix::net::UnixStream,
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -11,7 +11,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
@@ -30,7 +29,7 @@ struct Live {
     open: AtomicBool,
     clients: Mutex<HashMap<u64, TcpStream>>,
     service: Arc<dyn Service>,
-    wake: UnixStream,
+    listener: TcpListener,
 }
 struct Connected(Arc<Live>, u64);
 impl Drop for Connected {
@@ -45,7 +44,9 @@ impl Live {
     fn close(&self) {
         if self.open.swap(false, Ordering::AcqRel) {
             self.service.revoke();
-            let _ = self.wake.shutdown(Shutdown::Both);
+            // On Linux shutdown stops accepting synchronously and wakes poll.
+            // A bookmark may immediately reopen on this same port.
+            let _ = socket2::SockRef::from(&self.listener).shutdown(Shutdown::Both);
             for stream in self.clients.lock().unwrap().values() {
                 let _ = stream.shutdown(Shutdown::Both);
             }
@@ -76,88 +77,49 @@ impl Server {
         ip: Ipv4Addr,
         interface: Option<(&str, u32)>,
         service: Arc<dyn Service>,
+        port: Option<u16>,
     ) -> io::Result<Self> {
-        if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let listener = TcpListener::bind((ip, 0))?;
-        if let Some((name, index)) = interface {
-            use std::{ffi::CString, os::fd::AsRawFd};
-            let name = CString::new(name).map_err(|_| io::ErrorKind::InvalidInput)?;
-            if index == 0 || name.as_bytes().is_empty() || name.as_bytes().len() >= libc::IFNAMSIZ {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            // SAFETY: name is NUL terminated, the socket stays open for both calls.
-            let bound = unsafe {
-                libc::setsockopt(
-                    listener.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_BINDTODEVICE,
-                    name.as_ptr().cast(),
-                    name.as_bytes_with_nul().len() as _,
-                )
-            };
-            if bound != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if unsafe { libc::if_nametoindex(name.as_ptr()) } != index {
-                return Err(io::ErrorKind::AddrNotAvailable.into());
-            }
-        }
-        listener.set_nonblocking(true)?;
+        let listener = lan::bind(ip, interface, port.unwrap_or(0))?;
         let address = listener.local_addr()?;
-        let token = format!("/{}/", Uuid::new_v4().simple());
-        let url = format!("http://{address}{token}");
-        let (wake, cancel) = UnixStream::pair()?;
+        let endpoint = Arc::new(Endpoint::new(address, port.is_some()));
+        let url = endpoint.url();
         let live = Arc::new(Live {
             open: true.into(),
             clients: Mutex::default(),
             service,
-            wake,
+            listener,
         });
         let owner = live.clone();
         thread::Builder::new()
             .name("share-listen".into())
             .spawn(move || {
-                accept(
-                    listener,
-                    cancel,
-                    &owner,
-                    Arc::new(Endpoint {
-                        host: address.to_string(),
-                        token,
-                    }),
-                );
+                accept(&owner, endpoint);
                 owner.close();
             })?;
         Ok(Server { live, address, url })
     }
 }
 
-struct Endpoint {
-    host: String,
-    token: String,
-}
-fn accept(listener: TcpListener, cancel: UnixStream, live: &Arc<Live>, endpoint: Arc<Endpoint>) {
+fn accept(live: &Arc<Live>, endpoint: Arc<Endpoint>) {
     use std::os::fd::AsRawFd;
-    let mut poll = [listener.as_raw_fd(), cancel.as_raw_fd()].map(|fd| libc::pollfd {
-        fd,
+    let mut poll = libc::pollfd {
+        fd: live.listener.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
-    });
+    };
     let mut serial = 0u64;
     while live.open() {
-        // SAFETY: both descriptors stay open until the listener thread exits.
-        let ready = unsafe { libc::poll(poll.as_mut_ptr(), 2, -1) };
+        // SAFETY: the listener stays open until the listener thread exits.
+        let ready = unsafe { libc::poll(&mut poll, 1, -1) };
         if ready == 0
             || (ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted)
         {
             continue;
         }
-        if ready < 0 || poll[1].revents != 0 || poll[0].revents & libc::POLLIN == 0 {
+        if ready < 0 || !live.open() || poll.revents & libc::POLLIN == 0 {
             break;
         }
-        let (mut stream, _) = match listener.accept() {
+        let (mut stream, _) = match live.listener.accept() {
             Ok(pair) => pair,
             Err(e)
                 if matches!(
@@ -201,20 +163,6 @@ fn accept(listener: TcpListener, cancel: UnixStream, live: &Arc<Live>, endpoint:
     }
 }
 
-fn headers(
-    out: &mut dyn Write,
-    status: &str,
-    ty: &str,
-    length: Option<u64>,
-    extra: &str,
-) -> io::Result<()> {
-    write!(out,"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: {ty}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n{extra}")?;
-    if let Some(n) = length {
-        write!(out, "Content-Length: {n}\r\n")?;
-    }
-    out.write_all(b"\r\n")
-}
-
 fn failure_status(error: &Failure) -> &'static str {
     use Failure::*;
     match error {
@@ -250,61 +198,6 @@ fn respond(out: &mut dyn Write, result: Result<Value>) -> io::Result<()> {
     out.write_all(&bytes)
 }
 
-struct Message<'a> {
-    method: &'a str,
-    path: &'a str,
-    range: Option<&'a str>,
-    len: u64,
-    json: bool,
-}
-
-fn parse<'a>(buf: &'a [u8], endpoint: &Endpoint) -> Option<Message<'a>> {
-    let mut slots = [httparse::EMPTY_HEADER; 40];
-    let mut head = httparse::Request::new(&mut slots);
-    if head.parse(buf).ok()? != httparse::Status::Complete(buf.len()) || head.version != Some(1) {
-        return None;
-    }
-    let field = |name: &str| -> Option<Option<&'a str>> {
-        let mut it = head
-            .headers
-            .iter()
-            .filter(|h| h.name.eq_ignore_ascii_case(name));
-        let first = it
-            .next()
-            .map(|h| std::str::from_utf8(h.value))
-            .transpose()
-            .ok()?;
-        it.next().is_none().then_some(first)
-    };
-    if field("Host")?? != endpoint.host
-        || field("Transfer-Encoding")?.is_some()
-        || field("Expect")?.is_some()
-        || field("Origin")?.is_some_and(|v| v.strip_prefix("http://") != Some(&endpoint.host))
-    {
-        return None;
-    }
-    let method = head.method?;
-    let path = head.path?.strip_prefix(&endpoint.token)?;
-    let range = field("Range")?;
-    let len = match field("Content-Length")? {
-        Some(v) if v.bytes().all(|c| c.is_ascii_digit()) => v.parse().ok()?,
-        None if matches!(method, "GET" | "HEAD") => 0,
-        _ => return None,
-    };
-    let json = field("Content-Type")?.is_some_and(|v| {
-        v.split(';')
-            .next()
-            .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
-    });
-    Some(Message {
-        method,
-        path,
-        range,
-        len,
-        json,
-    })
-}
-
 fn handle_one(socket: &mut TcpStream, endpoint: &Endpoint, live: &Live) -> io::Result<()> {
     let mut reader = BufReader::new(socket.try_clone()?);
     let mut buf = Vec::new();
@@ -318,20 +211,25 @@ fn handle_one(socket: &mut TcpStream, endpoint: &Endpoint, live: &Live) -> io::R
             return Ok(());
         }
     }
-    let Some(req) = parse(&buf, endpoint) else {
+    let Some(mut req) = parse(&buf, endpoint) else {
         return respond(socket, Err(Failure::Expired));
     };
     if !live.open() {
         return Ok(());
     }
+    let Some(path) = endpoint.relative(req.path) else {
+        return headers(socket, "410 Gone", "text/plain", Some(0), "");
+    };
+    req.path = path;
     let service = &live.service;
     let head = req.method == "HEAD";
     if matches!(req.method, "GET" | "HEAD") && req.len == 0 {
+        let html;
         let asset = match req.path {
-            "" => Some((
-                "text/html; charset=utf-8",
-                include_str!("../web/index.html"),
-            )),
+            "" => {
+                html = endpoint.index(include_str!("../web/index.html"));
+                Some(("text/html; charset=utf-8", html.as_str()))
+            }
             "app.js" => Some((
                 "text/javascript; charset=utf-8",
                 include_str!("../web/app.js"),

@@ -827,6 +827,7 @@ pub(super) fn system_name(action: SystemAction) -> &'static str {
         SystemAction::Screenshot => "截图",
         SystemAction::PowerMenu => "电源菜单",
         SystemAction::ToggleKeyboard => store::TOUCH_KEYBOARD_LABEL,
+        SystemAction::RemoteInput => store::REMOTE_INPUT_LABEL,
         SystemAction::SwitchApplication { .. } => "切换应用",
     }
 }

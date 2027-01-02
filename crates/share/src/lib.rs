@@ -1,6 +1,7 @@
 //! On-demand file exchange. Session supplies exactly one authorized scope per listener.
 
 mod http;
+pub mod lan;
 mod scope;
 pub use scope::{Admission, Scope, Zone};
 pub mod games;
@@ -162,18 +163,32 @@ pub trait Archive: Send {
     fn write(self: Box<Self>, output: &mut dyn Write) -> std::io::Result<()>;
 }
 
+pub enum Entry {
+    Files,
+    Selection,
+}
+
 pub fn serve_on(
+    entry: Entry,
     address: Ipv4Addr,
     interface: &str,
     index: u32,
     service: Arc<dyn Service>,
 ) -> std::io::Result<Server> {
-    Server::listen(address, Some((interface, index)), service)
+    Server::listen(
+        address,
+        Some((interface, index)),
+        service,
+        match entry {
+            Entry::Files => Some(lan::FILES_PORT),
+            Entry::Selection => None,
+        },
+    )
 }
 
 pub fn serve(address: Ipv4Addr, service: Arc<dyn Service>) -> std::io::Result<Server> {
     if !address.is_loopback() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    Server::listen(address, None, service)
+    Server::listen(address, None, service, None)
 }

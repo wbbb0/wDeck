@@ -1086,7 +1086,7 @@ const SYSTEM_TARGETS: &[&[SystemAction]] = {
         &[VolumeUp, VolumeDown, Mute],
         &[BrightnessUp, BrightnessDown, DoNotDisturb],
         &[Home, Previous, Switcher, Sidebar, PowerMenu],
-        &[ToggleKeyboard, Screenshot],
+        &[ToggleKeyboard, RemoteInput, Screenshot],
     ]
 };
 

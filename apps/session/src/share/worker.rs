@@ -61,10 +61,7 @@ enum Network {
 impl Network {
     fn description(&self) -> (String, String) {
         match self {
-            Self::Lan(l) => (
-                format!("lan-{}-{}", l.index, l.address),
-                format!("{} · {}", l.interface, l.address),
-            ),
+            Self::Lan(l) => (format!("lan-{}-{}", l.index, l.address), l.label()),
             Self::Ap(t) => (
                 format!("ap-{}", t.interface),
                 format!(
@@ -206,9 +203,26 @@ impl Session {
             return Err(Failure::Expired);
         }
         let scope = Arc::new(scope);
+        let entry = if self.selection.is_some() {
+            wdeck_share::Entry::Selection
+        } else {
+            wdeck_share::Entry::Files
+        };
         let server = Arc::new(
-            wdeck_share::serve_on(link.address, &link.interface, link.index, scope.clone())
-                .map_err(|_| Failure::Conflict("无法在此网络开启共享"))?,
+            wdeck_share::serve_on(
+                entry,
+                link.address,
+                &link.interface,
+                link.index,
+                scope.clone(),
+            )
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AddrInUse && self.selection.is_none() {
+                    Failure::Conflict("文件管理端口被占用，请关闭占用程序后重试")
+                } else {
+                    Failure::Conflict("无法在此网络开启共享")
+                }
+            })?,
         );
         {
             let mut current = self.gate.server.lock().unwrap();
@@ -247,7 +261,9 @@ impl Session {
             }
             view.networks = options.iter().map(Network::description).collect();
             let choice = if initial {
-                options.iter().find(|n| matches!(n, Network::Lan(_)))
+                let mut lan = options.iter().filter(|n| matches!(n, Network::Lan(_)));
+                let first = lan.next();
+                first.filter(|_| self.selection.is_some() || lan.next().is_none())
             } else {
                 options
                     .iter()

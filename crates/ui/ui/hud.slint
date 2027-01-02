@@ -12,7 +12,9 @@ export struct HudData {
     editor-visible: bool, editor-top: bool, background-alpha: float,
 }
 export struct HudRect { x: float, y: float, width: float, height: float }
+export struct HudPlacement { hud: HudRect, badge: HudRect }
 export struct HudArea {
+    badge: bool, badge-right: bool, badge-bottom: bool, badge-origin: HudRect,
     width: float, height: float, panel-width: float, panel-height: float,
     right: bool, bottom: bool, side: float, sidebar-progress: float, footer: float,
     keyboard: HudRect, editor: HudRect, controls: HudRect, pitch: float,
@@ -142,15 +144,63 @@ component DirectionPanel inherits Rectangle {
 // Only edges and discrete surfaces start a new transition. Live geometry
 // (including a reversing sidebar) stays on its owner's clock.
 struct HudIntent {
-    right:bool, bottom:bool, dialog:bool, notice:bool, reader:bool, feedback:bool, volume:bool,
+    right:bool, bottom:bool, badge-right:bool, badge-bottom:bool, dialog:bool, notice:bool, reader:bool, feedback:bool, volume:bool,
+}
+
+// An inert, high-contrast indicator independent of the HUD background.
+component RemoteIndicator inherits Rectangle {
+    in property <int> status;
+    private property <bool> waiting:status == 1;
+    private property <bool> paused:status == 4;
+    private property <bool> busy:status == 3;
+    private property <bool> compact:self.width < 60 * Palette.u;
+    private property <color> ink:busy ? #101a11 : #ffffff;
+    private property <color> signal:waiting ? #ffffff : paused ? #ffd279 : busy ? #224303 : #c2f46d;
+    border-radius:7 * Palette.u;
+    border-width:1px; border-color:#ffffff30;
+    background:busy ? #c2f46d : #0c171df5;
+    Rectangle {
+        x:(root.compact ? 6 : 10) * Palette.u; y:(parent.height - self.height)/2;
+        width:7 * Palette.u; height:self.width;
+        border-radius:self.width/2; border-width:1.4 * Palette.u; border-color:root.signal;
+        background:root.waiting ? transparent : root.signal;
+    }
+    Rectangle {
+        x:(root.compact ? 18 : 23) * Palette.u; y:(parent.height - self.height)/2;
+        width:12 * Palette.u; height:17 * Palette.u;
+        border-width:1.6 * Palette.u; border-color:root.ink; border-radius:3 * Palette.u;
+        if !root.paused : Rectangle {
+            width:4 * Palette.u; height:1.5 * Palette.u; background:root.ink;
+            x:(parent.width - self.width)/2; y:12 * Palette.u;
+        }
+        for i in (root.paused ? 2 : 0) : Rectangle {
+            x:(3 + i*4) * Palette.u; y:5 * Palette.u;
+            width:2 * Palette.u; height:7 * Palette.u; background:root.signal;
+        }
+    }
+    if !compact : Label {
+        x:40 * Palette.u; width:64 * Palette.u; height:parent.height;
+        font-size:13 * Palette.u; font-weight:650; color:root.ink;
+        horizontal-alignment:center; vertical-alignment:center;
+        text:root.waiting ? "等待连接" : root.paused ? "已暂停" : root.busy ? "操作中" : "远程输入";
+    }
 }
 
 export component HudOverlay inherits Rectangle {
+    in property <bool> badge-enabled;
+    in property <int> badge-state;
+    in property <bool> badge-right;
+    in property <bool> badge-bottom;
+    in property <bool> badge-editor;
+    in property <bool> badge-editor-top;
+    callback badge-placement(bool);
+    private property <bool> placed:placement.badge.width > 0;
+    changed placed => { root.badge-placement(root.placed); }
     in property <HudData> data;
     in property <DirectionData> directions;
     in property <bool> show-directions;
     in property <bool> mistake;
-    pure callback direction-position(HudArea, HudRect, float, float) -> HudRect;
+    pure callback direction-position(HudArea, HudPlacement, float, float) -> HudRect;
     in property <float> side;
     in property <length> footer;
     in property <bool> controls;
@@ -170,23 +220,24 @@ export component HudOverlay inherits Rectangle {
     in property <bool> feedback;
     in property <bool> volume;
     in property <HudRect> indicator;
-    pure callback position(HudArea) -> HudRect;
+    pure callback position(HudArea) -> HudPlacement;
 
     private property <HudIntent> request:{
-        right:data.right, bottom:data.bottom, dialog:dialog, notice:notice,
+        right:data.right, bottom:data.bottom, badge-right:badge-right, badge-bottom:badge-bottom, dialog:dialog, notice:notice,
         reader:reader, feedback:feedback, volume:volume,
     };
     private property <HudIntent> goal;
-    private property <HudRect> origin;
+    private property <HudPlacement> origin;
     private property <bool> changing-corner;
     private property <float> end;
     private property <float> phase:end;
     animate phase {duration:root.changing-corner ? Palette.smooth : Palette.fast; easing:Curves.surface;}
-    init => { goal = request; }
+    init => { goal = request; root.badge-placement(root.placed); }
     changed request => {
-        let corner = goal.right != request.right || goal.bottom != request.bottom;
+        let corner = goal.right != request.right || goal.bottom != request.bottom
+            || goal.badge-right != request.badge-right || goal.badge-bottom != request.badge-bottom;
         // Read the current frame with the old goal before redirecting it.
-        origin = bounds;
+        origin = placement;
         changing-corner = corner;
         end = phase + (phase>0 ? -1 : 1);
         goal = request;
@@ -194,7 +245,8 @@ export component HudOverlay inherits Rectangle {
 
     editor-motion := KeyboardMotion {
         screen-height:root.height; panel-height:root.keyboard-height;
-        shown:root.data.editor-visible; top:root.data.editor-top;
+        shown:root.badge-enabled ? root.badge-editor : root.data.editor-visible;
+        top:root.badge-enabled ? root.badge-editor-top : root.data.editor-top;
     }
     private property <float> w:self.width/Palette.u;
     private property <float> h:self.height/Palette.u;
@@ -210,10 +262,12 @@ export component HudOverlay inherits Rectangle {
         return close-bit(i) + 2*close-bit(i+1) + 4*close-bit(i+2);
     }
     private property <int> close-mask:controls ? close-row(0) + 8*close-row(3) + 64*close-row(6) : 0;
-    private property <HudRect> bounds:position(area);
+    private property <HudPlacement> placement:position(area);
     private property <HudArea> area:{
         width:w, height:h, panel-width:data.width, panel-height:data.height,
-        right:goal.right, bottom:goal.bottom, origin:origin,
+        right:goal.right, bottom:goal.bottom, origin:origin.hud,
+        badge:badge-enabled, badge-right:goal.badge-right, badge-bottom:goal.badge-bottom,
+        badge-origin:origin.badge,
         // Landing takes over the retiring banner's motion. A manual dock
         // change still owns its independent timeline.
         remaining:Palette.reduced || (landing.visible && !changing-corner) ? 0 : clamp(abs(phase - end),0,1),
@@ -237,11 +291,16 @@ export component HudOverlay inherits Rectangle {
     };
     if data.rows.length > 0 : HudPanel {
         data:root.data;
-        x:root.bounds.x*Palette.u; y:root.bounds.y*Palette.u;
-        width:root.bounds.width*Palette.u; height:root.bounds.height*Palette.u;
+        x:root.placement.hud.x*Palette.u; y:root.placement.hud.y*Palette.u;
+        width:root.placement.hud.width*Palette.u; height:root.placement.hud.height*Palette.u;
+    }
+    if placed : RemoteIndicator {
+        status:root.badge-state;
+        x:root.placement.badge.x*Palette.u; y:root.placement.badge.y*Palette.u;
+        width:root.placement.badge.width*Palette.u; height:root.placement.badge.height*Palette.u;
     }
     if show-directions : DirectionPanel {
         data:root.directions; mistake:root.mistake;
-        bounds:root.direction-position(root.area, root.bounds, self.panel-width, self.panel-height);
+        bounds:root.direction-position(root.area, root.placement, self.panel-width, self.panel-height);
     }
 }

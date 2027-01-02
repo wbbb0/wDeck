@@ -275,7 +275,7 @@ impl Layouts {
             &mut model,
             current,
             &[
-                &[Switcher, Previous, ToggleKeyboard],
+                &[Switcher, Previous, ToggleKeyboard, RemoteInput],
                 &[Mute, DoNotDisturb, Home],
             ],
             |action| crate::direction_title(action).unwrap_or_else(|| views::system_name(action)),

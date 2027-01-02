@@ -833,7 +833,7 @@ impl Context {
     fn publish_editor(&mut self) {
         if self.active
             && self.role.is_builtin_app()
-            && (self.status.keyboard_routing || self.status.hud_enabled)
+            && (self.status.keyboard_routing || self.status.observe_overlay_bounds)
         {
             let visible = self.edit.is_some() && self.w.get_editor_keys();
             let top = visible && self.w.get_keyboard_top();
@@ -1387,6 +1387,13 @@ impl Runtime {
             }
             return;
         }
+        if let Action::Receive(Event::RemoteBadge(view)) = event {
+            if self.c.role.is_layer() {
+                self.c.hud.badge(&self.c.w, view);
+                self.c.badge_ticket(view);
+            }
+            return;
+        }
         if let Action::Receive(Event::DirectionHint(hint)) = event {
             if self.c.role == Role::Shell && !self.c.active && self.c.w.get_scene_visible() {
                 self.c.hud.directions(&self.c.w, hint);
@@ -1833,7 +1840,7 @@ impl Runtime {
             }
             Action::Receive(Event::Status(status)) => {
                 let publish = (status.keyboard_routing && !c.status.keyboard_routing)
-                    || (status.hud_enabled && !c.status.hud_enabled);
+                    || (status.observe_overlay_bounds && !c.status.observe_overlay_bounds);
                 let auto_ended = c.status.auto_keyboard && !status.auto_keyboard;
                 c.status = status;
                 if auto_ended && c.edit.is_some() && !c.editor_manual && c.w.get_editor_keys() {

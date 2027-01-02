@@ -44,12 +44,20 @@ fn save(db: &Connection, confirmed: &mut HudConfig, next: HudConfig) -> Result<(
     Ok(())
 }
 
+pub(crate) fn dock_field(key: &str, label: &str, dock: HudDock) -> Field {
+    let index = DOCKS.iter().position(|(d, _)| *d == dock).unwrap();
+    Field::new(key, label).choice(DOCKS.map(|(_, label)| label), index)
+}
+
+pub(crate) fn parse_dock(value: &str) -> Result<Option<HudDock>> {
+    Ok(DOCKS.get(value.parse::<usize>()?).map(|(dock, _)| *dock))
+}
+
 pub(super) fn appearance_fields(config: &HudConfig) -> [Field; 3] {
-    let dock = DOCKS.iter().position(|(d, _)| *d == config.dock).unwrap();
     [
         Field::new("hud.layout", "类型")
             .choice(HudLayout::ALL.map(HudLayout::label), config.layout.index()),
-        Field::new("hud.dock", "停靠位置").choice(DOCKS.map(|(_, label)| label), dock),
+        dock_field("hud.dock", "停靠位置", config.dock),
         Field::new("hud.transparency", "背景透明度")
             .range(0, 100, TRANSPARENCY_STEP.into(), config.transparency.into())
             .range_format(wdeck_protocol::RangeFormat::Percent)
@@ -209,7 +217,7 @@ impl Core {
                 next.layout = layout;
             }
             "hud.dock" => {
-                let Some(&(dock, _)) = DOCKS.get(value.parse::<usize>()?) else {
+                let Some(dock) = parse_dock(value)? else {
                     return Ok(());
                 };
                 next.dock = dock;

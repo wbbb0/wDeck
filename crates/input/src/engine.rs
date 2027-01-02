@@ -1947,11 +1947,7 @@ impl Engine {
                 device.raw_axes[index * 2..index * 2 + 2].fill(0);
             }
         }
-        if magnitude <= config.deadzone {
-            device.stick_active[index] = false;
-        } else if magnitude >= config.deadzone + config.hysteresis {
-            device.stick_active[index] = true;
-        }
+        device.stick_active[index] = stick_engaged(config, magnitude, device.stick_active[index]);
         let direction = if (if keyboard {
             index == 0
         } else {
@@ -2324,6 +2320,10 @@ fn trigger_button(axis: Axis) -> Button {
     } else {
         Button::RightTrigger
     }
+}
+
+fn stick_engaged(config: StickConfig, magnitude: f32, held: bool) -> bool {
+    magnitude > config.deadzone && (held || magnitude >= config.deadzone + config.hysteresis)
 }
 
 fn vector(device: &Device, index: usize) -> (f32, f32) {

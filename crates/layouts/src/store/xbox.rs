@@ -22,6 +22,10 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS wdeck_layout_xbox_pr
         PRIMARY KEY(owner,base)
     );";
 
+pub(super) fn is_xbox(db: &Connection, id: &str) -> Result<bool> {
+    Ok(id == XBOX_ID || profile(db, id)?)
+}
+
 pub(crate) fn profile(db: &Connection, id: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM wdeck_layout_xbox_presets_v1 WHERE preset=?1)",
@@ -73,6 +77,11 @@ fn patch(db: &Connection, owner: &str, base: &str) -> Result<LayoutPatch> {
 }
 
 fn save_choice(db: &Connection, owner: &str, revision: i64, selected: Option<&str>) -> Result<()> {
+    db.execute(
+        "INSERT INTO wdeck_layout_choices(owner,native) VALUES(?1,1)
+         ON CONFLICT(owner) DO UPDATE SET native=1",
+        [owner],
+    )?;
     db.execute(
         "INSERT INTO wdeck_layout_xbox_owners_v1(owner,owner_revision,selected)
          VALUES(?1,?2,?3)
@@ -134,11 +143,6 @@ pub(crate) fn select(db: &Connection, id: &str, preset: &str) -> Result<()> {
         resolve(&tx, base)?.0.apply(&patch(&tx, &id, base)?)?;
     }
     tx.execute(
-        "INSERT INTO wdeck_layout_choices(owner,native) VALUES(?1,1)
-         ON CONFLICT(owner) DO UPDATE SET native=1",
-        [&id],
-    )?;
-    tx.execute(
         "INSERT INTO wdeck_layout_owners(owner) VALUES(?1)
          ON CONFLICT(owner) DO UPDATE SET revision=revision+1",
         [&id],
@@ -149,8 +153,23 @@ pub(crate) fn select(db: &Connection, id: &str, preset: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn inherited(db: &Connection, owner: &str) -> Result<Option<String>> {
+    if owner_preset(db, owner)?.is_some() {
+        return Ok(None);
+    }
+    let default = default_id(db)?;
+    Ok(is_xbox(db, &default)?.then_some(default))
+}
+
+fn effective_id(db: &Connection, owner: &str) -> Result<String> {
+    if choice(db, owner)? == Some(true) {
+        return assigned(db, owner);
+    }
+    Ok(inherited(db, owner)?.unwrap_or_else(|| XBOX_ID.into()))
+}
+
 pub(crate) fn configured(db: &Connection, id: &str) -> Result<ResolvedLayout> {
-    let selected = assigned(db, id)?;
+    let selected = effective_id(db, id)?;
     let mut layout = resolve_layout(db, base_id(&selected))?;
     if layout.preset.mode != OutputMode::MappedXbox {
         return Err(LayoutError::Changed);
@@ -169,7 +188,7 @@ pub(crate) fn configured(db: &Connection, id: &str) -> Result<ResolvedLayout> {
 }
 
 pub(crate) fn editor_base(db: &Connection, id: &str) -> Result<(LayoutPreset, LayoutPatch, i64)> {
-    let selected = assigned(db, id)?;
+    let selected = effective_id(db, id)?;
     let base = base_id(&selected);
     let patch = patch(db, id, base)?;
     let revision = owner_revision(db, id)?;
@@ -184,10 +203,10 @@ pub(crate) fn save_game_override(
 ) -> Result<()> {
     let id = owner_id(id)?;
     let tx = db.unchecked_transaction()?;
-    if super::choice(&tx, &id)? != Some(true) || owner_revision(&tx, &id)? != expected {
+    if !uses_xbox(&tx, &id)? || owner_revision(&tx, &id)? != expected {
         return Err(LayoutError::Changed);
     }
-    let selected = assigned(&tx, &id)?;
+    let selected = effective_id(&tx, &id)?;
     let base = base_id(&selected);
     resolve(&tx, base)?.0.apply(&patch)?;
     let revision = expected.checked_add(1).ok_or(LayoutError::Changed)?;
@@ -213,11 +232,16 @@ pub(crate) fn save_game_override(
         (true, false) => Some(GAME_XBOX_ID),
         (false, _) => Some(base),
     };
+    // The first saved Xbox override pins its base, even when the game
+    // previously followed a default and had no owner row yet.
     tx.execute(
-        "UPDATE wdeck_layout_owners SET revision=?2 WHERE owner=?1",
+        "INSERT INTO wdeck_layout_owners(owner,revision) VALUES(?1,?2)
+         ON CONFLICT(owner) DO UPDATE SET revision=excluded.revision",
         params![&id, revision],
     )?;
-    save_choice(&tx, &id, revision, selected)?;
+    if !empty || choice(&tx, &id)? == Some(true) {
+        save_choice(&tx, &id, revision, selected)?;
+    }
     tx.commit()?;
     Ok(())
 }

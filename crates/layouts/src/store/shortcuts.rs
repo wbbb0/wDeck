@@ -38,6 +38,7 @@ fn defaults() -> BTreeMap<Button, Binding> {
     ])
 }
 
+#[cfg(test)]
 pub(crate) fn factory() -> LayoutPreset {
     LayoutPreset::builtin(
         Preset {
@@ -48,12 +49,14 @@ pub(crate) fn factory() -> LayoutPreset {
     )
 }
 
-/// UI hosts only inherit the global shortcuts, never a game's bindings.
+/// Built-in shortcut defaults, including read-only legacy customizations.
 pub fn system_shortcuts(db: &Connection) -> Result<Preset> {
     Ok(builtin(db, Preset::desktop())?.value)
 }
 
 pub(super) fn builtin(db: &Connection, mut preset: Preset) -> Result<LayoutPreset> {
+    // The previous editor stored a single delta shared by every template.
+    // Retain it on upgrade without rewriting existing choices or user presets.
     let (patch, revision) = shortcuts(db)?;
     preset.fn_bindings = defaults();
     Ok(LayoutPreset::builtin(patch.apply(preset)?, revision))
@@ -105,6 +108,8 @@ pub(crate) fn shortcut_revision(db: &Connection) -> Result<i64> {
     )?)
 }
 
+// Simulate writes by a downgraded editor. Current clients edit layout layers.
+#[cfg(test)]
 pub(crate) fn put_shortcuts(db: &Connection, patch: &LayoutPatch, expected: i64) -> Result<()> {
     validate(patch)?;
     let defaults = defaults();

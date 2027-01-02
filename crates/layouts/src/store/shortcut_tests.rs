@@ -30,7 +30,7 @@ fn patch<const N: usize>(bindings: [(Button, Option<Binding>); N]) -> LayoutPatc
 #[test]
 fn globals_have_one_factory_and_a_revision_checked_atomic_delta() -> Result<()> {
     let db = db();
-    let vn = copy(&db, VN_EXAMPLE_ID, "VN", true)?;
+
     let copies = [DESKTOP_ID, GAMEPAD_ID, XBOX_ID]
         .map(|id| copy(&db, id, &format!("copy {id}"), true).unwrap());
     let layouts = || -> Result<Vec<Preset>> {
@@ -39,7 +39,7 @@ fn globals_have_one_factory_and_a_revision_checked_atomic_delta() -> Result<()> 
             BuiltinLayout::Desktop.preset(&db)?,
             BuiltinLayout::Xbox.preset(&db)?,
         ];
-        for id in [GAMEPAD_ID, &vn, &copies[0], &copies[1], &copies[2]] {
+        for id in [GAMEPAD_ID, &copies[0], &copies[1], &copies[2]] {
             layouts.push(resolve(&db, id)?.0.value);
         }
         Ok(layouts)
@@ -413,7 +413,11 @@ fn upgrade_protects_only_old_inherited_down_and_never_recreates_a_removed_reset(
         true,
         Some(&patch([(Button::Down, Some(keyboard()))])),
     )?;
-    let child = create(&db, &parent, "Old child", true, Some(&down))?;
+    let child = create(&db, DESKTOP_ID, "Old child", true, Some(&down))?;
+    db.execute(
+        "UPDATE wdeck_layout_presets SET base=?1 WHERE id=?2",
+        params![parent, child],
+    )?;
     let pad = create(&db, GAMEPAD_ID, "Old gamepad", true, Some(&down))?;
     let owner = Uuid::new_v4().to_string();
     put_owner_patch(

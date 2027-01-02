@@ -53,7 +53,7 @@ fn settings_route(view: &View) -> Option<SettingsRoute> {
         View::Hud => SettingsRoute::Hud,
         View::HudEditor => SettingsRoute::HudEditor,
         View::Proxy => SettingsRoute::Proxy,
-        View::Download(screen) if screen.shared_settings() => SettingsRoute::Downloads,
+        View::Download(download::Screen::Settings) => SettingsRoute::Downloads,
         View::SaveSync => SettingsRoute::SaveSync,
         View::FanCurve => SettingsRoute::FanCurve,
         _ => return None,
@@ -85,15 +85,6 @@ fn settings_view(route: SettingsRoute) -> View {
 impl Pages {
     pub(crate) fn settings_position(&self) -> Option<SettingsRoute> {
         settings_route(self.view_ref(SETTINGS)?)
-    }
-
-    pub(super) fn download_return_cursor(&self, view: &View) -> Option<String> {
-        let pending = self.pending_settings.as_ref()?;
-        let View::Download(child) = pending.origin.as_ref()? else {
-            return None;
-        };
-        let (parent, key) = child.settings_parent()?;
-        (pending.movement == SettingsMove::Back && view == &View::Download(parent)).then_some(key)
     }
 
     /// Only the ordinary category projection is public. Deep links, prompts
@@ -247,7 +238,7 @@ impl Pages {
         let Some(field) = p.wire.field(key).filter(|field| !field.disabled) else {
             return false;
         };
-        let Control::Text { secret, limit } = field.control else {
+        let Control::Text { secret, .. } = field.control else {
             return false;
         };
         match &p.view {
@@ -258,9 +249,6 @@ impl Pages {
                     | ("display", "bottom.seconds", false)
             ),
             View::Proxy => !secret && matches!(key, "name" | "host-address" | "port" | "address"),
-            View::Download(download::Screen::Rules) => {
-                !secret && download::rule_editor(&p.wire, key, limit)
-            }
             View::SaveSync => matches!((key, secret), ("device-name", false) | ("password", true)),
             _ => false,
         }
@@ -322,12 +310,6 @@ impl Core {
                 {
                     Some("请先完成当前代理确认")
                 }
-                Some(View::Download(_))
-                    if movement == SettingsMove::Open
-                        && self.pages.browser_rule_drafts.contains_key(&SETTINGS) =>
-                {
-                    Some("请先处理当前下载规则")
-                }
                 Some(View::FanCurve) if self.fan_has_edits() && view != View::FanCurve => {
                     Some("请先处理风扇曲线的更改")
                 }
@@ -379,9 +361,6 @@ impl Core {
             self.pages.proxy = proxy::State::wired();
         }
         let download_settings = View::Download(download::Screen::Settings);
-        if old == Some(View::Download(download::Screen::ReviewRule)) {
-            self.pages.browser_rule_drafts.remove(&SETTINGS);
-        }
         if old.as_ref() == Some(&download_settings) && view != download_settings {
             self.withdraw_file_view(SETTINGS, &download_settings);
             self.pages.settings_download_location = None;

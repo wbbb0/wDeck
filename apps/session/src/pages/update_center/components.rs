@@ -1,6 +1,5 @@
 //! Read-only component summaries. Settings owns its controls and permission checks.
 use super::*;
-use crate::downloads::firefox::model::State as Browser;
 use crate::updater::shortcut::State;
 
 impl Core {
@@ -90,31 +89,6 @@ impl Core {
                     .value(dark.value),
             );
         }
-        let browser = self.browser_downloads.status();
-        if browser.state != Browser::Disabled {
-            let state = match browser.state {
-                Browser::Connected => "已连接",
-                Browser::Repair => "需要修复",
-                Browser::Outdated => "扩展需要更新",
-                _ if browser.busy => "正在检查",
-                _ if self
-                    .tasks
-                    .desktop_runs
-                    .contains_key("app:org.mozilla.firefox.desktop") =>
-                {
-                    "等待扩展连接"
-                }
-                _ if self.has_application("org.mozilla.firefox.desktop") => "浏览器未运行",
-                _ => "未检测到浏览器",
-            };
-            let mut field = Field::new("component.firefox", "Firefox 下载助手")
-                .jump()
-                .value(state);
-            if matches!(browser.state, Browser::Repair | Browser::Connected) {
-                field = field.note(browser.reason);
-            }
-            page.push(field);
-        }
         page.push(
             Field::new("component.steam", "Steam 客户端")
                 .jump()
@@ -178,9 +152,6 @@ impl Core {
                 SettingsCategory::Developer,
                 crate::workers::debug_dark::SETTING,
             ),
-            "component.firefox" if self.browser_downloads.status().state != Browser::Disabled => {
-                View::Download(download::Screen::Browser)
-            }
             _ => return Ok(()),
         };
         self.open_management(ManagementKind::Settings, None, Some(target))

@@ -296,7 +296,7 @@ impl Core {
         }
         p
     }
-    pub(super) fn download_page(&self, role: Role, s: Screen) -> Page {
+    pub(super) fn download_page(&self, s: Screen) -> Page {
         let d = &self.downloads;
         match s {
             Screen::List | Screen::Incoming(_) => self.download_list(),
@@ -315,6 +315,7 @@ impl Core {
                     p.push(Field::new("clear", "清除 wDeck 完成记录").danger());
                 }
                 p.push(Field::new("settings", "下载设置").jump());
+                p.push(self.browser_settings_link());
                 p
             }
             Screen::Close => Page::new("downloads.close", "关闭下载管理？")
@@ -361,14 +362,13 @@ impl Core {
                         } else {
                             format!("{} MiB/s", c.limit_mib)
                         }),
-                    self.browser_settings_link().section("浏览器"),
                 ])
             }
             Screen::Browser
             | Screen::DisableBrowser
             | Screen::Rules
             | Screen::ReviewRule
-            | Screen::Rule(_) => self.browser_settings_page(role, s),
+            | Screen::Rule(_) => self.browser_settings_page(s),
             Screen::Firefox(id, generation, revision, page) => {
                 self.firefox_page(id, generation, revision, page)
             }

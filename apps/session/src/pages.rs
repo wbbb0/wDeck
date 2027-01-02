@@ -287,7 +287,7 @@ impl View {
             View::SaveSync | View::FanCurve => role == SETTINGS,
             View::SteamList => role == STEAM_LIST,
             View::Download(screen) => {
-                role == DOWNLOADS || role == SETTINGS && screen.shared_settings()
+                role == DOWNLOADS || role == SETTINGS && *screen == download::Screen::Settings
             }
             View::Gallery => role == GALLERY,
             View::Storage
@@ -525,7 +525,7 @@ pub(super) struct Pages {
     settings_candidate: Option<settings_navigation::Candidate>,
     settings_back: Option<u64>,
     settings_download_location: Option<u64>,
-    browser_rule_drafts: HashMap<Role, String>,
+    browser_rule_draft: Option<String>,
     management_editor: Option<management_editor::Grant>,
     // Only the projection currently granted to the shared Saves window.
     // Other instances keep their own draft and generation in Archives.
@@ -674,7 +674,9 @@ impl Pages {
     }
 
     pub(super) fn forget_client(&mut self, role: Role) {
-        self.browser_rule_drafts.remove(&role);
+        if role == DOWNLOADS {
+            self.browser_rule_draft = None;
+        }
         self.retire_device(role);
         self.permits.remove(&role);
         self.stacks.remove(&role);
@@ -912,11 +914,6 @@ impl Core {
                     }
                     page.cursor = key;
                     page.cursor_request = self.pages.next();
-                }
-            }
-            if let Some(key) = self.pages.download_return_cursor(&view) {
-                if page.field(&key).is_some_and(|f| !f.disabled) {
-                    page.cursor = key;
                 }
             }
         }
@@ -1508,7 +1505,7 @@ impl Core {
             View::Remove(id) => self.remove_page(&self.game(id)?),
             View::SteamInstall { id, .. } => self.steam_install_page(&self.game(id)?),
             View::SteamList => self.steam_list_page(),
-            View::Download(screen) => self.download_page(r, *screen),
+            View::Download(screen) => self.download_page(*screen),
             View::Gallery => self.gallery_page(),
             View::Device(section) => {
                 let ticket = self.pages.next();

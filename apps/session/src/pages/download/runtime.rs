@@ -3,23 +3,24 @@ use crate::downloads::transfer::Event as Transfer;
 
 impl Core {
     pub(crate) fn refresh_browser_downloads(&mut self) -> Result<()> {
-        for role in [DOWNLOADS, SETTINGS] {
-            if !self.focus.valid(self.focus.epoch, role)
-                || role == SETTINGS
-                    && (self.pages.settings_back.is_some() || self.pages.pending_settings.is_some())
-            {
-                continue;
-            }
-            if let Some(View::Download(screen)) = self.pages.view_ref(role) {
-                if screen.shared_settings()
-                    || matches!(
-                        screen,
-                        Screen::List | Screen::Firefox(..) | Screen::Intent(_) | Screen::Discard(_)
-                    )
-                {
-                    self.render_page(role)?;
-                }
-            }
+        if self.focus.valid(self.focus.epoch, DOWNLOADS)
+            && matches!(
+                self.pages.view_ref(DOWNLOADS),
+                Some(View::Download(
+                    Screen::List
+                        | Screen::More
+                        | Screen::Browser
+                        | Screen::DisableBrowser
+                        | Screen::Rules
+                        | Screen::ReviewRule
+                        | Screen::Rule(_)
+                        | Screen::Firefox(..)
+                        | Screen::Intent(_)
+                        | Screen::Discard(_)
+                ))
+            )
+        {
+            self.render_page(DOWNLOADS)?;
         }
         Ok(())
     }

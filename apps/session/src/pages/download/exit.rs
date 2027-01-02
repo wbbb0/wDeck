@@ -72,14 +72,14 @@ impl Core {
 
     pub(crate) fn download_exit_blocker(&self) -> Option<&'static str> {
         if self.browser_downloads.exit_busy() || self.downloads.locations != 0 {
-            return Some("请等待浏览器操作或下载目录检查完成");
+            return Some("请等待 Firefox 操作或下载目录检查完成");
         }
-        if !self.pages.browser_rule_drafts.is_empty()
+        if self.pages.reviewing_download_rule()
             || !self.download_ui.draft.url.is_empty()
             || !self.download_ui.draft.name.is_empty()
             || self.download_ui.draft.replacement.is_some()
         {
-            return Some("请先处理下载链接或浏览器规则草稿");
+            return Some("请先处理下载链接或 Firefox 扩展的规则草稿");
         }
         if self.downloads.pending_write() {
             return Some("请等待下载保存、清理或恢复完成");

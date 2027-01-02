@@ -372,32 +372,34 @@ fn browser_time() -> u64 {
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
-fn frame_actor_browser_link_stops_at_browser_after_drilling_into_rules() -> Result<()> {
+fn frame_actor_firefox_menu_replaces_the_prompt_and_returns_to_the_list() -> Result<()> {
     download_actor(|core| {
-        core.open(Role::Home, Route::Updates)?;
-        let caller = present_actor(core, UPDATES)?;
-        core.open_management(
-            ManagementKind::Settings,
-            None,
-            Some(View::Download(Screen::Browser)),
-        )?;
-        present_actor(core, SETTINGS)?;
-        let first = core.pages.permits[&SETTINGS].wire.revision;
-        core.push(SETTINGS, View::Download(Screen::Rules))?;
-        assert!(!core.at_management_landing(SETTINGS));
-        core.back(SETTINGS)?;
-        assert_eq!(
-            core.pages.view(SETTINGS),
-            Some(View::Download(Screen::Browser))
-        );
-        let rev = core.pages.permits[&SETTINGS].wire.revision;
-        assert_ne!(first, rev);
-        core.back(SETTINGS)?;
-        core.settings_return(first, SettingsRoute::Downloads.parent())?;
-        assert!(core.waiting.is_none());
-        core.settings_return(rev, SettingsRoute::Downloads.parent())?;
-        assert_eq!(present_actor(core, UPDATES)?, caller);
-        assert!(core.pages.authorize(UPDATES, rev, "rules", "").is_none());
+        core.show_download(None)?;
+        present_actor(core, DOWNLOADS)?;
+        press(core, Screen::List, "downloads.more", "")?;
+        let more = shown(core, Screen::More);
+        let entry = more.field("browser").unwrap();
+        assert_eq!(entry.label, "Firefox 扩展");
+        assert_eq!(entry.control, Control::Jump);
+        assert_eq!(entry.value, "未设置");
+        let old = more.revision;
+        press(core, Screen::More, "browser", "")?;
+        let browser = shown(core, Screen::Browser);
+        assert_eq!(browser.title, "Firefox 扩展");
+        assert!(browser.field("enable").is_some() && browser.field("install").is_none());
+        let revision = browser.revision;
+        assert!(core
+            .pages
+            .authorize(DOWNLOADS, old, "settings", "")
+            .is_none());
+        core.back(DOWNLOADS)?;
+        shown(core, Screen::List);
+        assert!(core.pages.at_tool_root(DOWNLOADS));
+        assert!(core
+            .pages
+            .authorize(DOWNLOADS, revision, "enable", "")
+            .is_none());
+        assert!(!core.download_leaving());
         Ok(())
     })
 }
@@ -778,33 +780,18 @@ fn download_settings_actor(core: &mut Core) -> Result<String> {
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
-fn frame_actor_firefox_settings_return_to_the_correct_owner_and_revoke_old_controls() -> Result<()>
-{
+fn frame_actor_firefox_is_absent_from_both_download_settings_hosts() -> Result<()> {
     download_actor(|core| {
         download_settings_actor(core)?;
-        let settings = core.pages.permits[&SETTINGS].wire.revision;
-        core.field(SETTINGS, settings, "browser", String::new())?;
-        let browser = core.pages.permits[&SETTINGS].wire.clone();
-        assert_eq!(
-            core.pages.view(SETTINGS),
-            Some(View::Download(Screen::Browser))
-        );
-        assert!(browser.field("enable").is_some() && browser.field("install").is_none());
-        core.back(SETTINGS)?;
-        assert_eq!(
-            core.pages.view(SETTINGS),
-            Some(View::Download(Screen::Settings))
-        );
-        let returned = &core.pages.permits[&SETTINGS].wire;
-        assert_eq!(returned.cursor, "browser");
-        let revision = returned.revision;
+        let settings = core.pages.permits[&SETTINGS].wire.clone();
+        assert!(settings.field("browser").is_none());
         assert!(core
             .pages
-            .authorize(SETTINGS, browser.revision, "enable", "")
+            .authorize(SETTINGS, settings.revision, "browser", "")
             .is_none());
         core.back(SETTINGS)?;
         core.refresh_browser_downloads()?;
-        core.settings_return(revision, SettingsRoute::Downloads.parent())?;
+        core.settings_return(settings.revision, SettingsRoute::Downloads.parent())?;
         assert_eq!(
             core.pages.view(SETTINGS),
             Some(View::System(SettingsCategory::Storage))
@@ -814,18 +801,16 @@ fn frame_actor_firefox_settings_return_to_the_correct_owner_and_revoke_old_contr
         present_actor(core, DOWNLOADS)?;
         press(core, Screen::List, "downloads.more", "")?;
         press(core, Screen::More, "settings", "")?;
-        press(core, Screen::Settings, "browser", "")?;
-        let own = shown(core, Screen::Browser);
-        assert_eq!(own.fields, browser.fields);
-        assert!(core
-            .pages
-            .authorize(DOWNLOADS, browser.revision, "enable", "")
-            .is_none());
-        core.back(DOWNLOADS)?;
-        shown(core, Screen::Settings);
+        let own = shown(core, Screen::Settings);
+        assert!(own.field("browser").is_none());
+        for key in ["directory", "count", "rate"] {
+            assert_eq!(
+                own.field(key).unwrap().control,
+                settings.field(key).unwrap().control
+            );
+        }
         core.back(DOWNLOADS)?;
         shown(core, Screen::List);
-        assert!(!core.download_leaving());
         Ok(())
     })
 }
@@ -969,15 +954,22 @@ fn frame_actor_downloads_duplicate_details_keep_the_add_form_and_skip_the_prompt
 }
 
 #[test]
-fn settings_cannot_authorize_browser_transfer_controls_or_recovery() {
+fn settings_cannot_authorize_firefox_management_transfers_or_recovery() {
     let id = Uuid::new_v4();
     let mut pages = Pages::default();
     for screen in [
+        Screen::Browser,
+        Screen::DisableBrowser,
+        Screen::Rules,
+        Screen::ReviewRule,
+        Screen::Rule(id),
         Screen::Firefox(id, 1, 1, TaskPage::Cancel),
         Screen::Intent(id),
         Screen::Discard(id),
     ] {
         let view = View::Download(screen);
+        assert!(!view.accepts_data_host(UPDATES));
+        assert!(view.accepts_data_host(DOWNLOADS));
         pages.stacks.insert(SETTINGS, vec![view.clone()]);
         let page = pages.grant(SETTINGS, view, confirm("确认", "测试", "确认"));
         assert!(page.accepts(page.revision, "ok", ""));
@@ -991,7 +983,7 @@ fn settings_cannot_authorize_browser_transfer_controls_or_recovery() {
         Page::new("downloads.rules", "直链规则")
             .fields([Field::new("rule-url", "公开直链").edit(1024)]),
     );
-    assert!(pages.settings_editor_allowed(page.revision, "rule-url"));
+    assert!(!pages.settings_editor_allowed(page.revision, "rule-url"));
     let next = pages.grant(
         SETTINGS,
         view,

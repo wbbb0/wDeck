@@ -1,4 +1,4 @@
-//! Settings and Downloads share the same Firefox settings and permissions.
+//! Firefox extension management belongs to Downloads.
 use super::*;
 use crate::downloads::firefox::model::{rule_url, Action, Rule, State, Status};
 
@@ -6,39 +6,12 @@ const RULE_LIMIT: usize = 1024;
 
 impl Pages {
     pub(crate) fn reviewing_download_rule(&self) -> bool {
-        self.browser_rule_drafts.contains_key(&DOWNLOADS)
+        self.browser_rule_draft.is_some()
     }
 }
 
 pub(in crate::pages) fn rule_editor(page: &Page, key: &str, limit: usize) -> bool {
     page.id == "downloads.rules" && key == "rule-url" && limit == RULE_LIMIT
-}
-
-impl Screen {
-    pub(crate) fn shared_settings(self) -> bool {
-        matches!(
-            self,
-            Self::Settings
-                | Self::Browser
-                | Self::DisableBrowser
-                | Self::Rules
-                | Self::ReviewRule
-                | Self::Rule(_)
-        )
-    }
-
-    // Settings keeps a single typed Downloads route. Its transient subpages
-    // must return inside that route before the client pops the category.
-    pub(in crate::pages) fn settings_parent(self) -> Option<(Self, String)> {
-        Some(match self {
-            Self::Browser => (Self::Settings, "browser".into()),
-            Self::DisableBrowser => (Self::Browser, "disable".into()),
-            Self::Rules => (Self::Browser, "rules".into()),
-            Self::ReviewRule => (Self::Rules, "rule-url".into()),
-            Self::Rule(id) => (Self::Rules, format!("rule.{id}")),
-            _ => return None,
-        })
-    }
 }
 
 fn label(state: State) -> &'static str {
@@ -52,7 +25,7 @@ fn label(state: State) -> &'static str {
 }
 
 fn settings(s: Status<'_>, rules: usize) -> Page {
-    let mut p = Page::new("downloads.browser", "浏览器下载");
+    let mut p = Page::new("downloads.browser", "Firefox 扩展");
     p.push(
         Field::new("status", "Firefox")
             .value(label(s.state))
@@ -61,12 +34,12 @@ fn settings(s: Status<'_>, rules: usize) -> Page {
     );
     let disabled = s.state == State::Disabled;
     if disabled {
-        p.push(Field::new("enable", "注册助手").off(s.busy));
+        p.push(Field::new("enable", "启用本机通信").off(s.busy));
     }
     if !s.published {
-        let release = Field::new("release", "扩展尚未发布").readonly();
+        let release = Field::new("release", "Firefox 扩展尚未发布").readonly();
         p.push(if disabled {
-            release.note("已有扩展可在注册助手后连接。")
+            release.note("启用本机通信后，已有扩展即可连接。")
         } else {
             release
         });
@@ -81,7 +54,7 @@ fn settings(s: Status<'_>, rules: usize) -> Page {
     }
     p.push(Field::new("check", "重新检测").off(s.busy));
     if matches!(s.state, State::Waiting | State::Repair) {
-        p.push(Field::new("repair", "修复助手").off(s.busy));
+        p.push(Field::new("repair", "修复本机通信").off(s.busy));
     }
     p.push(
         Field::new("show", "显示 Firefox 下载")
@@ -111,7 +84,7 @@ fn settings(s: Status<'_>, rules: usize) -> Page {
                 .off(s.busy),
         );
     }
-    p.push(Field::new("disable", "停用助手").danger().off(s.busy));
+    p.push(Field::new("disable", "停用本机通信").danger().off(s.busy));
     p
 }
 
@@ -156,28 +129,27 @@ fn rules_page(rules: &[Rule], editable: bool) -> Page {
 
 impl Core {
     pub(super) fn browser_settings_link(&self) -> Field {
-        Field::new("browser", "浏览器下载").child().value(format!(
-            "Firefox · {}",
-            label(self.browser_downloads.status().state)
-        ))
+        Field::new("browser", "Firefox 扩展")
+            .jump()
+            .value(label(self.browser_downloads.status().state))
     }
 
-    pub(super) fn browser_settings_page(&self, role: Role, screen: Screen) -> Page {
+    pub(super) fn browser_settings_page(&self, screen: Screen) -> Page {
         let b = &self.browser_downloads;
         let s = b.status();
         match screen {
             Screen::Browser => settings(s, b.rules().len()),
             Screen::DisableBrowser if s.state != State::Disabled && !s.busy => confirm(
-                "停用 Firefox 助手？",
-                "将停止接收浏览器下载。Firefox 中的扩展和已有下载会保留。",
+                "停用 Firefox 扩展的本机通信？",
+                "将停止接收 Firefox 下载。Firefox 中的扩展和已有下载会保留。",
                 "停用",
             ),
             Screen::Rules => rules_page(b.rules(), !s.busy && s.can_capture),
             Screen::ReviewRule if s.can_capture && !s.busy => self
                 .pages
-                .browser_rule_drafts
-                .get(&role)
-                .map_or_else(expired, |url| review(url)),
+                .browser_rule_draft
+                .as_deref()
+                .map_or_else(expired, review),
             Screen::Rule(id) => {
                 let Some(rule) = b.rules().iter().find(|r| r.id == id) else {
                     return expired();
@@ -223,10 +195,10 @@ impl Core {
                     self.inform("请输入不含登录信息、查询参数或片段的公开直链");
                     return Ok(());
                 };
-                self.pages.browser_rule_drafts.insert(role, url);
+                self.pages.browser_rule_draft = Some(url);
                 let result = self.push(role, View::Download(Screen::ReviewRule));
                 if result.is_err() {
-                    self.pages.browser_rule_drafts.remove(&role);
+                    self.pages.browser_rule_draft = None;
                 }
                 return result;
             }
@@ -237,7 +209,7 @@ impl Core {
                 return self.push(role, View::Download(Screen::Rule(id)));
             }
             (Screen::ReviewRule, "ok") => {
-                let Some(url) = self.pages.browser_rule_drafts.get(&role) else {
+                let Some(url) = self.pages.browser_rule_draft.as_ref() else {
                     return self.render_page(role);
                 };
                 Action::AddRule(url.clone())
@@ -341,7 +313,10 @@ mod tests {
     fn unpublished_extension_still_accepts_registration_but_never_installation() {
         let first = settings(Status::default(), 0);
         assert!(first.accepts(first.revision, "enable", ""));
-        assert_eq!(first.field("release").unwrap().label, "扩展尚未发布");
+        assert_eq!(
+            first.field("release").unwrap().label,
+            "Firefox 扩展尚未发布"
+        );
         assert!(first.field("install").is_none());
         let waiting = settings(
             Status {

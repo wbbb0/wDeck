@@ -73,6 +73,10 @@ def build(directory, public, expected, output):
     with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
         kit = Path(temporary) / "kit.tar.xz"
         with tarfile.open(kit, "w:xz") as archive:
+            directory_entry = tarfile.TarInfo(folder)
+            directory_entry.type = tarfile.DIRTYPE
+            directory_entry.mode = 0o700
+            archive.addfile(directory_entry)
             for name, data in files.items():
                 item = tarfile.TarInfo(folder + "/" + name)
                 item.mode = 0o700 if name.endswith(".desktop") else 0o600

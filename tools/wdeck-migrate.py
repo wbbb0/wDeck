@@ -213,7 +213,7 @@ def migrate():
                 prompt += "\n完整安装会核对电源与散热服务和 Armada 系统更新服务，再逐项确认。"
             else:
                 prompt += "\n" + SYSTEM["NO_ADMIN"]
-        if selected == tag or (registered and journal.data["prepared"] == target):
+        if setup.applies(selected, registered):
             options["components"] = "完成设置、修复或移除系统组件"
     elif action in options:
         prompt += "\n仅安装前端。系统组件需在独立 Plasma 桌面完成设置。"

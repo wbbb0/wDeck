@@ -119,6 +119,18 @@ class Migration(unittest.TestCase):
     def journal(self):
         return json.loads(self.state.read_bytes())
 
+    def test_archive_has_a_private_discoverable_directory_with_default_umask(self):
+        data = self.root / "default"
+        apps = data / "applications"
+        apps.mkdir(parents=True)
+        sp.run(["tar", "-xf", self.output, "-C", apps], check=True, umask=0o022)
+        kit = apps / self.kit.name
+        self.assertEqual(kit.stat().st_mode & 0o777, 0o700)
+        record = json.loads((kit / "identity.json").read_bytes())
+        record["release"] = json.loads((kit / "target.json").read_bytes())
+        with patch.dict(os.environ, XDG_DATA_HOME=str(data)):
+            self.assertTrue(API["desktop_kit"](record, API["key_bytes"](self.public.read_bytes())))
+
     def test_archive_and_desktop_launch_from_xdg_with_spaces(self):
         with self.assertRaises(FileExistsError):
             PACK["build"](self.assets, self.public, TAG, self.output)
@@ -384,6 +396,14 @@ class Migration(unittest.TestCase):
         self.assertIn("尚未生效", self.ui("check")[-1][1])
         self.assertIsNone(self.journal()["pending"])
         self.assertIn("已选回", self.ui("recover", tag)[-1][1])
+        if tools == TOOLS:
+            # A cancelled switch may retain the pending selection intent.
+            recovered = self.journal()
+            API["save"](self.state, dict(recovered, pending=recovered["prepared"]))
+            with patch.dict(self.entry["SYSTEM"], desktop=lambda: True, administrator=lambda *_: False), \
+                    patch.dict(self.entry["API"], system_inventory=lambda: None):
+                self.assertIn("components", self.ui(None)[0])
+            API["save"](self.state, recovered)
         inode = selected.stat().st_ino
         bundle.unlink()  # No second download for a withdrawn, intact copy.
         self.assertIn("已选择", self.ui("direct", str(self.assets))[-1][1])
@@ -412,11 +432,62 @@ class Migration(unittest.TestCase):
         bundle.write_bytes(saved)
         self.assertEqual(self.latest(selected, self.assets), "status")
         self.assertIn("已确认生效", self.ui("check")[-1][1])
+        if tools == TOOLS:
+            self.reselect_materials(kit, saved)
         self.assertIn("已选回", self.ui("recover", tag)[-1][1])
+        # The departed release remains in prepared during and after recovery.
+        state = self.journal()
+        self.assertEqual(state["prepared"], state["active"])
+        with patch.dict(system, desktop=lambda: True, administrator=lambda *_: False), \
+                patch.dict(api, system_inventory=lambda: None):
+            self.assertNotIn("components", self.ui(None)[0])
+            with self.assertRaises(system["Deferred"]):
+                kit.layouts()
+            state["active"], state["previous"] = state["current"], state["active"]
+            API["save"](self.state, state)
+            self.assertEqual(state["prepared"], state["previous"])
+            self.assertNotIn("components", self.ui(None)[0])
+            with self.assertRaises(system["Deferred"]):
+                kit.layouts()
         self.assertEqual(self.link.resolve(), old)
         self.assertEqual(self.journal()["high"], 50)
         self.assertEqual(self.trust.read_bytes(), trusted)
         self.assertEqual(self.db.read_bytes(), before)
+
+    def reselect_materials(self, kit, saved):
+        kit.layouts()
+        retained = kit.journal.materials
+        before = self.journal()
+        # A failure after handoff must not prompt or replay any authorization.
+        with self.assertRaisesRegex(OSError, "lost reply"):
+            with kit.files(None):
+                raise OSError("lost reply")
+        kit.dialog.assert_not_called()
+        kit.dialog.return_value = str(self.assets)
+        for name in ("record.json", "release.sig", "bundle"):
+            path = retained / name
+            original = path.read_bytes()
+            damaged = bytes([original[0] ^ 1]) + original[1:]
+            path.write_bytes(damaged)
+            with kit.files(None) as inputs:
+                self.assertEqual(os.pread(inputs[2], len(saved), 0), saved)
+            self.assertEqual(path.read_bytes(), damaged)
+            path.write_bytes(original)
+        (retained / "bundle").unlink()
+        with kit.files(None) as inputs:
+            self.assertEqual(os.pread(inputs[2], len(saved), 0), saved)
+        kit.dialog.return_value = None
+        with self.assertRaisesRegex(self.entry["SYSTEM"]["Deferred"], "已取消"):
+            with kit.files(None):
+                self.fail("cancelled selection returned inputs")
+        kit.dialog.return_value = str(self.assets)
+        signature = self.assets / "release.sig"
+        signature.write_bytes(b"0" * 64)
+        with self.assertRaisesRegex(self.entry["API"]["Failure"], "signature"):
+            with kit.files(None):
+                self.fail("unsigned input accepted")
+        self.assertFalse((retained / "bundle").exists())
+        self.assertEqual(self.journal(), before)
 
     @unittest.skipUnless(os.getuid(), "desktop kit requires an unprivileged uid")
     def test_signed_direct_retry_withdraw_activate_and_rollback(self):

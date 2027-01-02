@@ -576,7 +576,7 @@ def preferences():
     assert wait("按键布局") == layouts_host
     assert clients("主页") == [origin]
     snap("layout-management")
-    key("e", "Return")
+    key("Return")
     snap("preset-draft")
     key("Escape")
     snap("preset-cancelled")

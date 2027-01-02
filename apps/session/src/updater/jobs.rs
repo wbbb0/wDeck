@@ -80,12 +80,14 @@ pub(super) enum Handoff {
     #[default]
     None,
     Waiting(Instant),
+    Refresh,
     Checked,
 }
 
 impl Handoff {
     pub(super) fn due(&mut self, now: Instant) -> bool {
-        if matches!(self,Self::Waiting(since) if now.duration_since(*since)>=Duration::from_secs(26))
+        if matches!(self, Self::Refresh)
+            || matches!(self, Self::Waiting(since) if now.duration_since(*since) >= Duration::from_secs(26))
         {
             *self = Self::Checked;
             return true;
@@ -141,6 +143,22 @@ pub(super) fn observe(
 }
 
 impl Center {
+    /// Recheck an expired request only on an explicit local refresh. The
+    /// journal and its ID remain unchanged. Concurrent presses coalesce.
+    pub(super) fn refresh_handoff(&mut self) {
+        if self.writable
+            && self.armada
+            && self.expected.is_some()
+            && self.unresolved
+            && !self.polling
+            && !self.active()
+            && matches!(self.handoff, Handoff::Checked)
+        {
+            self.handoff = Handoff::Refresh;
+            self.next_job = Some(Instant::now());
+        }
+    }
+
     pub(super) fn record(&mut self, db: &rusqlite::Connection, next: Option<Pending>) -> bool {
         let saved = serde_json::to_string(&self.prefs)
             .ok()
@@ -250,7 +268,7 @@ impl Center {
                     Activity::Busy
                 }
                 Handoff::Waiting(_) => Activity::Busy,
-                Handoff::Checked => Activity::Idle,
+                Handoff::Refresh | Handoff::Checked => Activity::Idle,
             }
         } else {
             if own.is_none() || matches!(self.handoff, Handoff::Waiting(_)) {

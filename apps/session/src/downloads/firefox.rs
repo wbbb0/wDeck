@@ -136,6 +136,7 @@ impl Core {
         }
         let until = now.saturating_add(90 * SECOND);
         let accepted = state.candidate.is_none()
+            && !self.pages.reviewing_download_rule()
             && !self.download_leaving()
             && !self.downloads.closing
             && (self.downloads.live || !self.downloads.busy());
@@ -229,7 +230,8 @@ impl Core {
         if c.approved {
             return Ok(());
         }
-        if c.task.as_deref() != self.pages.management_task(pages::DOWNLOADS)
+        if self.pages.reviewing_download_rule()
+            || c.task.as_deref() != self.pages.management_task(pages::DOWNLOADS)
             || c.entry != self.pages.tool_entry(pages::DOWNLOADS)
             || c.draft != self.download_ui.draft
         {
@@ -269,6 +271,7 @@ impl Core {
         self.notices.retire_browser(id);
         let accepted = c.approved
             && active
+            && !self.pages.reviewing_download_rule()
             && self.downloads.accepting()
             && !self.download_leaving()
             && self.focus.valid(self.focus.epoch, pages::DOWNLOADS)

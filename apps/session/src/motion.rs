@@ -442,6 +442,9 @@ impl Core {
         let Some(exit) = self.monitor.motion.finish(generation, Some(role)) else {
             return Ok(false);
         };
+        if role == Role::Switcher {
+            self.cancel_switcher_selection();
+        }
         if let Some(slide) = exit.visual.as_ref().filter(|v| v.kind == MotionKind::Slide) {
             self.start_motion(Exit {
                 generation,

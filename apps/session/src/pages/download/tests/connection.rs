@@ -138,6 +138,58 @@ impl Browser {
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_link_never_replaces_a_pending_rule() -> Result<()> {
+    connection_actor(|core| {
+        setup(core, &json!({"enabled":true}))?;
+        let _browser = Browser::connect(core, Uuid::new_v4(), Uuid::new_v4())?;
+        core.poll_firefox()?;
+        press(core, Screen::List, "downloads.more", "")?;
+        press(core, Screen::More, "settings", "")?;
+        press(core, Screen::Settings, "browser", "")?;
+        press(core, Screen::Browser, "rules", "")?;
+        let url = "https://example.org/release.zip";
+        press(core, Screen::Rules, "rule-url", url)?;
+        let review = shown(core, Screen::ReviewRule).revision;
+        let rejected = Uuid::new_v4();
+        let now = browser_time();
+        assert!(!core.receive_browser_link(rejected, now, BROWSER_URL));
+        core.open_browser_offer(rejected)?;
+        assert!(core.waiting.is_none());
+        assert_eq!(shown(core, Screen::ReviewRule).revision, review);
+        assert_eq!(core.pages.browser_rule_drafts[&DOWNLOADS], url);
+        core.back(DOWNLOADS)?;
+        shown(core, Screen::Rules);
+        assert!(!core.receive_browser_link(rejected, now, BROWSER_URL));
+
+        // Even a late draft under the same step must block a previously
+        // offered or already approved URL. Settings owns a separate draft.
+        core.pages.browser_rule_drafts.insert(SETTINGS, url.into());
+        for approved in [false, true] {
+            let id = Uuid::new_v4();
+            assert!(core.receive_browser_link(id, browser_time(), BROWSER_URL));
+            if approved {
+                claim(core, id, false)?;
+            }
+            core.pages.browser_rule_drafts.insert(DOWNLOADS, url.into());
+            if approved {
+                present_actor(core, DOWNLOADS)?;
+            } else {
+                claim(core, id, false)?;
+                assert!(core.waiting.is_none());
+            }
+            shown(core, Screen::Rules);
+            assert_eq!(
+                core.pages.browser_rule_drafts.remove(&DOWNLOADS).as_deref(),
+                Some(url)
+            );
+            assert_eq!(core.pages.browser_rule_drafts[&SETTINGS], url);
+        }
+        no_browser_task(core)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
 fn frame_actor_firefox_socket_snapshot_rejects_an_old_generation() -> Result<()> {
     connection_actor(|core| {
         setup(core, &json!({"enabled":true,"show":true}))?;

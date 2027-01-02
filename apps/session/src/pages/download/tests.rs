@@ -482,6 +482,72 @@ fn frame_actor_firefox_claim_needs_a_separate_single_request_start() -> Result<(
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_switcher_commits_download_selection_after_the_covered_base() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
+    for reduced in [true, false] {
+        let temp = tempfile::tempdir()?;
+        let (tx, signals) = crossbeam_channel::unbounded();
+        let (updates, requests) = crossbeam_channel::unbounded();
+        let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+        let pump = crate::frame::frame_pump(signals, requests);
+        core.theme.reduced = true;
+        core.downloads.config.directory = Some(Destination::select(&core.paths.home)?);
+        pump(&mut core, false)?;
+        core.open(Role::Home, Route::System)?;
+        pump(&mut core, false)?;
+        let id = Uuid::new_v4();
+        assert!(core.receive_browser_link(id, browser_time(), BROWSER_URL));
+        claim(&mut core, id, false)?;
+        pump(&mut core, false)?;
+        let task = core.owner_task().context("missing Downloads")?;
+        assert!(core.at_management_landing(DOWNLOADS));
+        if !reduced {
+            core.layer(Role::Switcher, false)?;
+            pump(&mut core, false)?;
+            assert!(core.focus.valid(core.focus.epoch, Role::Switcher));
+            core.theme.reduced = false;
+            core.select_switcher_task(task.clone())?;
+            assert!(core.reverse_exit(Role::Switcher)?);
+            core.theme.reduced = true;
+            core.return_from_layer()?;
+            pump(&mut core, false)?;
+            assert!(
+                core.at_management_landing(DOWNLOADS),
+                "a cancelled expansion must preserve the caller"
+            );
+        }
+        core.go("home")?;
+        pump(&mut core, false)?;
+        core.layer(Role::Switcher, false)?;
+        pump(&mut core, false)?;
+        assert!(core.focus.valid(core.focus.epoch, Role::Switcher));
+        core.theme.reduced = reduced;
+        core.select_switcher_task(task.clone())?;
+        if !reduced {
+            core.finish_motion()?;
+            core.finish_motion()?;
+        }
+        assert!(core
+            .focus
+            .target
+            .as_ref()
+            .is_some_and(|s| s.base.task == task && s.active_host() == Some(Role::Switcher)));
+        pump(&mut core, false)?;
+        assert!(core.focus.valid(core.focus.epoch, DOWNLOADS));
+        shown(&core, Screen::Add);
+        assert!(!core.at_management_landing(DOWNLOADS));
+        core.back(DOWNLOADS)?;
+        assert!(core.focus.valid(core.focus.epoch, DOWNLOADS));
+        shown(&core, Screen::List);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
 fn frame_actor_firefox_offer_back_returns_to_its_host_unless_manually_resumed() -> Result<()> {
     download_actor(|core| {
         core.open(Role::Home, Route::System)?;

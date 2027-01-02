@@ -511,8 +511,7 @@ impl Core {
                 if let Some(target) = self.updater.work_target(&id) {
                     self.open_updates(target)?;
                 } else if self.switchable_task(&id) && !self.import_hidden(&id) {
-                    self.manual_management_switch(&id);
-                    self.depart(&id, 0)?;
+                    self.select_switcher_task(id)?;
                 } else {
                     self.cards();
                 }

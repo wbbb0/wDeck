@@ -85,6 +85,8 @@ pub(super) struct Instances {
     // A return may end in Home, Files or an external application. Keep
     // the outgoing origin in place until that exact destination commits.
     returning: Option<Return>,
+    // Only a completed card activation ends the temporary return path.
+    selected_task: Option<String>,
     // Home is a permanent root. A temporary sheet can have its own caller.
     home_sheet_origin: Option<String>,
 }
@@ -150,6 +152,7 @@ impl Instances {
     }
 
     fn abandon_other_entry(&mut self, keep: &str) -> Option<Entry> {
+        self.selected_task.take_if(|task| task != keep);
         if self
             .returning
             .as_ref()
@@ -194,6 +197,7 @@ impl Instances {
     }
 
     pub(super) fn forget_source(&mut self, task: &str) {
+        self.selected_task.take_if(|selected| selected == task);
         if self
             .returning
             .as_ref()
@@ -340,16 +344,22 @@ impl Core {
             })
     }
 
+    pub(super) fn select_switcher_task(&mut self, task: String) -> Result<()> {
+        self.depart(&task, 0)?;
+        self.management.selected_task = Some(task);
+        Ok(())
+    }
+
+    pub(super) fn cancel_switcher_selection(&mut self) {
+        self.management.selected_task = None;
+    }
+
     pub(super) fn manual_management_switch(&mut self, task: &str) {
         self.imports.entered_from_switcher(task);
         if task == Role::Files.task() {
             self.end_file_visit();
         }
-        // Even choosing the underlying card from its own switcher is a
-        // deliberate activation, unlike dismissing the overlay with Back.
-        if self.focus.base().is_some_and(|base| base.task == task) {
-            self.management.take_source(task);
-        }
+        self.management.take_source(task);
     }
 
     pub(crate) fn management_install(&self, role: Role) -> Option<Uuid> {
@@ -461,6 +471,9 @@ impl Core {
     }
 
     pub(super) fn finish_app_return(&mut self, task: &str) -> Result<()> {
+        if self.management.selected_task.take().as_deref() == Some(task) {
+            self.manual_management_switch(task);
+        }
         self.commit_patch_entry(task)?;
         let pending = self.management.finish_return(task);
         let Some(pending) = pending else {

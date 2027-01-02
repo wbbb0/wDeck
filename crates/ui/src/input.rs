@@ -232,7 +232,7 @@ impl Context {
             Some(PopupAction::Move) => {
                 self.keyboard.cancel_touch();
                 self.w.set_keyboard_top(!self.w.get_keyboard_top());
-                if self.status.hud_enabled {
+                if self.status.observe_overlay_bounds {
                     self.publish_editor();
                 }
             }

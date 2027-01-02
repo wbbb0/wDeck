@@ -55,6 +55,90 @@ pub(super) struct Gate {
     watch: Option<Watch>,
     preview_serial: u64,
     preview_drawing: bool,
+    badge: BadgeProof,
+}
+
+// A badge is passive. It cannot commit a page or authorize screenshots.
+// Only one bounded X damage fence runs, even across rapid host changes.
+#[derive(Default)]
+struct BadgeProof {
+    ticket: Option<(u64, u64)>,
+    revision: u64,
+    visible: bool,
+    pending: bool,
+    drawing: bool,
+}
+
+impl Context {
+    pub(super) fn badge_ticket(&mut self, view: Option<BadgeView>) {
+        let ticket = view.map(|v| (v.badge.service, v.ticket));
+        let proof = &mut self.frame.badge;
+        if proof.ticket != ticket {
+            proof.ticket = ticket;
+            proof.visible = false;
+            proof.pending = false;
+            proof.revision = proof.revision.wrapping_add(1);
+        }
+        self.check_badge();
+    }
+
+    pub(super) fn check_badge(&mut self) {
+        let proof = &mut self.frame.badge;
+        let Some((service, ticket)) = proof.ticket else {
+            return;
+        };
+        let visible = self.w.get_badge_visible();
+        if visible != proof.visible {
+            proof.visible = visible;
+            proof.pending = visible;
+            proof.revision = proof.revision.wrapping_add(1);
+            if !visible {
+                self.link.send(Command::BadgePresented {
+                    service,
+                    ticket,
+                    visible: false,
+                });
+            }
+        }
+        if !proof.pending || proof.drawing {
+            return;
+        }
+        proof.pending = false;
+        let revision = proof.revision;
+        let Ok(window) = window::window_id(&self.w) else {
+            return;
+        };
+        let until = Instant::now() + Duration::from_secs(1);
+        proof.drawing = std::thread::Builder::new()
+            .name("badge-frame".into())
+            .spawn(move || {
+                let presented = draw_window(
+                    window,
+                    move |c| c.frame.badge.revision == revision && c.w.get_badge_visible(),
+                    Some(until),
+                )
+                .is_ok();
+                let _ = slint::invoke_from_event_loop(move || {
+                    RT.with(|slot| {
+                        let mut rt = slot.borrow_mut();
+                        let Some(rt) = rt.as_mut() else { return };
+                        let c = &mut rt.c;
+                        c.frame.badge.drawing = false;
+                        if c.frame.badge.revision == revision && c.w.get_badge_visible() {
+                            c.link.send(Command::BadgePresented {
+                                service,
+                                ticket,
+                                visible: presented
+                                    && Instant::now() < until
+                                    && window::window_id(&c.w).ok() == Some(window),
+                            });
+                        }
+                        c.check_badge();
+                    })
+                });
+            })
+            .is_ok();
+    }
 }
 
 impl Gate {

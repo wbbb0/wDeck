@@ -2,7 +2,8 @@
 //! Session supplies already validated readings. Nothing here samples a target,
 //! opens a window, injects input, or advances a frame or focus generation.
 use crate::{
-    model, sync_rows, Deck, DirectionData, DirectionLine, HudArea, HudData, HudReading, HudRect,
+    model, sync_rows, Deck, DirectionData, DirectionLine, HudArea, HudData, HudPlacement,
+    HudReading, HudRect,
 };
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use std::time::Duration;
@@ -195,9 +196,54 @@ pub(super) struct State {
     last: Option<Box<HudView>>,
     editor: Option<Box<HudEditor>>,
     mistake: Timer,
+    pulse: Timer,
+    badge: Option<wdeck_protocol::RemoteBadge>,
 }
 
 impl State {
+    pub(super) fn badge(&mut self, w: &Deck, view: Option<wdeck_protocol::BadgeView>) {
+        use wdeck_protocol::RemoteBadgeState::*;
+        let old = self.badge;
+        self.badge = view.map(|v| v.badge);
+        if old.is_some() != view.is_some() {
+            w.set_badge_enabled(view.is_some());
+        }
+        let Some(view) = view else {
+            self.pulse.stop();
+            w.set_badge_state(0);
+            return;
+        };
+        let (right, bottom) = dock_edges(view.badge.dock);
+        w.set_badge_right(right);
+        w.set_badge_bottom(bottom);
+        w.set_badge_editor(view.keyboard.is_some());
+        if let Some(edge) = view.keyboard {
+            w.set_badge_editor_top(edge == KeyboardEdge::Top);
+        }
+        if old.is_some_and(|b| b.service == view.badge.service && b.state == view.badge.state) {
+            return;
+        }
+        self.pulse.stop();
+        w.set_badge_state(match view.badge.state {
+            Waiting => 1,
+            Connected => 2,
+            Active => {
+                let weak = w.as_weak();
+                self.pulse.start(
+                    TimerMode::SingleShot,
+                    Duration::from_millis(480),
+                    move || {
+                        if let Some(w) = weak.upgrade() {
+                            w.set_badge_state(2);
+                        }
+                    },
+                );
+                3
+            }
+            Paused => 4,
+        });
+    }
+
     pub(super) fn directions(&self, w: &Deck, hint: Option<DirectionHint>) {
         self.mistake.stop();
         let mistake = hint.as_ref().is_some_and(|hint| hint.mistake);
@@ -309,8 +355,21 @@ fn direction_data(hint: DirectionHint) -> DirectionData {
 
 // Use the HUD's painted position throughout its motion. Showing or filtering
 // directions never moves the HUD or changes the banner's input rectangle.
-pub(super) fn place_directions(area: HudArea, hud: HudRect, width: f32, height: f32) -> HudRect {
-    let obstacles = [hud, area.notice, area.volume, area.feedback];
+pub(super) fn place_directions(
+    area: HudArea,
+    panels: HudPlacement,
+    width: f32,
+    height: f32,
+) -> HudRect {
+    let obstacles = [
+        panels.hud,
+        panels.badge,
+        area.notice,
+        area.volume,
+        area.feedback,
+        area.editor,
+        area.keyboard,
+    ];
     let panel = HudArea {
         width: area.width,
         height: area.height,
@@ -327,7 +386,12 @@ fn intersects(a: &HudRect, b: &HudRect) -> bool {
 
 const GAP: f32 = 8.;
 
-pub(super) fn place(area: HudArea) -> HudRect {
+#[cfg(test)]
+fn place(area: HudArea) -> HudRect {
+    layout(area).hud
+}
+
+pub(super) fn layout(area: HudArea) -> HudPlacement {
     let mut tracks: [HudRect; 14] = Default::default();
     tracks[0] = HudRect {
         x: 0.,
@@ -364,7 +428,7 @@ pub(super) fn place(area: HudArea) -> HudRect {
             landing: HudRect::default(),
             ..area.clone()
         };
-        Some(solve(&closed, &tracks[..count], &popups, None))
+        Some(arrange(&closed, &tracks[..count], &popups))
     } else {
         None
     };
@@ -383,22 +447,176 @@ pub(super) fn place(area: HudArea) -> HudRect {
         popups[1].height = 0.;
     }
     let tracks = &tracks[..count + 2];
-    let mut target = solve(&area, tracks, &popups, None);
+    let mut target = arrange(&area, tracks, &popups);
     if let Some(start) = grid {
-        let mut pose = blend(&start, &target, area.sidebar_progress);
-        // The interpolated pose must still clear the popup at its dock.
-        pose.y = if area.bottom {
-            pose.y.min(target.y)
-        } else {
-            pose.y.max(target.y)
+        target = transition(
+            &area,
+            tracks,
+            &popups,
+            &start,
+            target,
+            area.sidebar_progress,
+            true,
+        );
+    }
+    if area.remaining > 0. {
+        let start = HudPlacement {
+            hud: area.origin.clone(),
+            badge: area.badge_origin.clone(),
         };
-        target = solve(&area, tracks, &popups, Some(&pose));
+        // Preserve the single HUD's original slide. With a badge, neither
+        // member may cross a system surface on its way to the next dock.
+        let blocked = if area.badge { &popups[..] } else { &[] };
+        target = transition(
+            &area,
+            tracks,
+            blocked,
+            &start,
+            target,
+            1. - area.remaining,
+            false,
+        );
     }
-    if area.remaining <= 0. || area.origin.width <= 0. || target.width <= 0. {
-        return target;
+    target
+}
+
+const BADGE: [(f32, f32); 2] = [(112., 32.), (38., 24.)];
+
+fn fits(rect: &HudRect, width: f32, height: f32) -> bool {
+    rect.width >= width && rect.height >= height
+}
+
+fn arrange(area: &HudArea, tracks: &[HudRect], popups: &[HudRect]) -> HudPlacement {
+    let mut hud = solve(area, tracks, popups, None);
+    if !area.badge {
+        return HudPlacement {
+            hud,
+            ..Default::default()
+        };
     }
-    let pose = blend(&area.origin, &target, 1. - area.remaining);
-    solve(&area, tracks, &[], Some(&pose))
+    let same = area.right == area.badge_right && area.bottom == area.badge_bottom;
+    if same && fits(&hud, area.panel_width, area.panel_height) && hud.width > 0. {
+        for (width, height) in BADGE {
+            let group = HudArea {
+                panel_width: hud.width.max(width),
+                panel_height: hud.height + GAP + height,
+                ..area.clone()
+            };
+            let bounds = solve(&group, tracks, popups, None);
+            if !fits(&bounds, group.panel_width, group.panel_height) {
+                continue;
+            }
+            // Keep the HUD in a narrow slot below lower-right feedback
+            // rather than moving both panels across the notification.
+            if area.bottom
+                && area.feedback.height > 0.
+                && hud.y >= area.feedback.y + area.feedback.height
+                && bounds.y < area.feedback.y + area.feedback.height
+            {
+                break;
+            }
+            let align = |w| bounds.x + if area.right { bounds.width - w } else { 0. };
+            hud.x = align(hud.width);
+            hud.y = bounds.y + if area.bottom { height + GAP } else { 0. };
+            let badge = HudRect {
+                x: align(width),
+                y: bounds.y + if area.bottom { 0. } else { hud.height + GAP },
+                width,
+                height,
+            };
+            return HudPlacement { hud, badge };
+        }
+    }
+    let add = |occupied: &HudRect| {
+        let mut blocked: [HudRect; 5] = Default::default();
+        blocked[4] = occupied.clone();
+        blocked[..popups.len()].clone_from_slice(popups);
+        for (width, height) in BADGE {
+            let single = HudArea {
+                panel_width: width,
+                panel_height: height,
+                right: area.badge_right,
+                bottom: area.badge_bottom,
+                ..area.clone()
+            };
+            let rect = solve(&single, tracks, &blocked, None);
+            if fits(&rect, width, height) {
+                return Some(rect);
+            }
+        }
+        None
+    };
+    if let Some(badge) = add(&hud) {
+        return HudPlacement { hud, badge };
+    }
+    if hud.width > 0. {
+        // A final bounded priority pass can shrink the HUD, never the
+        // minimum recognizable indicator. No search inside free_regions.
+        if let Some(badge) = add(&HudRect::default()) {
+            return target_with_priority(area, tracks, popups, badge);
+        }
+    }
+    HudPlacement {
+        hud,
+        ..Default::default()
+    }
+}
+
+fn transition(
+    area: &HudArea,
+    tracks: &[HudRect],
+    popups: &[HudRect],
+    start: &HudPlacement,
+    target: HudPlacement,
+    t: f32,
+    grid: bool,
+) -> HudPlacement {
+    let mut hud = target.hud;
+    if start.hud.width > 0. && hud.width > 0. {
+        let mut pose = blend(&start.hud, &hud, t);
+        if grid {
+            pose.y = if area.bottom {
+                pose.y.min(hud.y)
+            } else {
+                pose.y.max(hud.y)
+            };
+        }
+        hud = solve(area, tracks, popups, Some(&pose));
+    }
+    let mut badge = target.badge;
+    if badge.width > 0. {
+        let mut pose = badge.clone();
+        if start.badge.width > 0. {
+            let blended = blend(&start.badge, &badge, t);
+            pose.x = blended.x;
+            pose.y = blended.y;
+        }
+        let mut blocked: [HudRect; 5] = Default::default();
+        blocked[..popups.len()].clone_from_slice(popups);
+        blocked[4] = hud.clone();
+        let shifted = solve(area, tracks, &blocked, Some(&pose));
+        if fits(&shifted, badge.width, badge.height) {
+            badge = shifted;
+        } else {
+            return target_with_priority(area, tracks, popups, badge);
+        }
+    }
+    HudPlacement { hud, badge }
+}
+
+fn target_with_priority(
+    area: &HudArea,
+    tracks: &[HudRect],
+    popups: &[HudRect],
+    badge: HudRect,
+) -> HudPlacement {
+    let mut blocked: [HudRect; 5] = Default::default();
+    blocked[..popups.len()].clone_from_slice(popups);
+    blocked[4] = badge.clone();
+    HudPlacement {
+        hud: solve(area, tracks, &blocked, None),
+        badge,
+    }
 }
 
 fn blend(a: &HudRect, b: &HudRect, t: f32) -> HudRect {

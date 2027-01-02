@@ -55,6 +55,13 @@ impl EditorBounds {
     }
 }
 
+struct BadgeSurface {
+    host: Host,
+    generation: u64,
+    view: BadgeView,
+    ready: bool,
+}
+
 struct Banner {
     toast: Toast,
     notice: Arc<Notice>,
@@ -110,6 +117,9 @@ pub(super) struct Overlays {
     banner_ticket: u64,
     hud_host: Option<Host>,
     hud: Option<HudView>,
+    badge: Option<RemoteBadge>,
+    badge_surface: Option<BadgeSurface>,
+    badge_ticket: u64,
     direction_host: Option<Host>,
     directions: Option<(u64, DirectionHint)>,
     editor: Option<EditorBounds>,
@@ -133,6 +143,9 @@ impl Overlays {
             banner_ticket: 0,
             hud_host: None,
             hud: None,
+            badge: None,
+            badge_surface: None,
+            badge_ticket: 0,
             direction_host: None,
             directions: None,
             editor: None,
@@ -150,7 +163,10 @@ impl Overlays {
     }
 
     pub(super) fn needed(&self) -> bool {
-        self.banner.is_some() || self.hud.is_some() || self.directions.is_some()
+        self.banner.is_some()
+            || self.hud.is_some()
+            || self.badge.is_some()
+            || self.directions.is_some()
     }
 
     pub(super) fn live(&self) -> Option<&Notice> {
@@ -244,8 +260,14 @@ impl Core {
             && next.layer.is_none()
             && next.base == old.base
             && self.control.leaving.is_none()
-            && self.overlays.hud_host.is_some()
-            && self.overlays.hud_host == self.overlay_host()
+            && self.overlay_host().is_some_and(|host| {
+                self.overlays.hud_host == Some(host)
+                    || self
+                        .overlays
+                        .badge_surface
+                        .as_ref()
+                        .is_some_and(|b| b.host == host)
+            })
         {
             next.layer = old
                 .sidebar_host()
@@ -351,6 +373,119 @@ impl Core {
         self.record_banner()
     }
 
+    pub(super) fn observe_overlay_bounds(&self) -> bool {
+        self.hud_enabled() || self.overlays.badge.is_some()
+    }
+
+    // The service owner supplies the lifetime. A visible connection panel
+    // takes its place and must never borrow the badge's presentation proof.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_remote_badge(&mut self, badge: Option<RemoteBadge>) -> Result<()> {
+        let old = self.overlays.badge;
+        if old == badge {
+            return Ok(());
+        }
+        self.overlays.badge = badge;
+        if old.map(|b| b.service) != badge.map(|b| b.service) {
+            if badge.is_some() {
+                self.overlays.rejected = None;
+            }
+            if old.is_none() || badge.is_none() {
+                self.status();
+            }
+        }
+        if badge.is_none() && !self.hud_enabled() {
+            self.overlays.editor = None;
+        }
+        self.sync_overlays()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn remote_badge_ready(&self, service: u64) -> bool {
+        self.control.leaving.is_none()
+            && self.focus.confirmed
+            && self.focus.phase == Phase::Idle
+            && self.overlays.badge_surface.as_ref().is_some_and(|b| {
+                b.ready
+                    && b.view.badge.service == service
+                    && b.generation == self.focus.epoch
+                    && self.overlay_host() == Some(b.host)
+            })
+    }
+
+    pub(super) fn badge_presented(
+        &mut self,
+        role: Role,
+        epoch: u64,
+        service: u64,
+        ticket: u64,
+        visible: bool,
+    ) {
+        let host = Host { role, epoch };
+        if self.overlay_host() != Some(host) {
+            return;
+        }
+        let Some(b) = &mut self.overlays.badge_surface else {
+            return;
+        };
+        if b.host != host
+            || b.generation != self.focus.epoch
+            || b.view.badge.service != service
+            || b.view.ticket != ticket
+        {
+            return;
+        }
+        // A withdrawn presentation cannot later be restored by a delayed
+        // duplicate proof. Reissue once, without retrying a failed fence.
+        let withdrawn = b.ready && !visible;
+        b.ready = visible;
+        if withdrawn {
+            self.overlays.badge_ticket = self.overlays.badge_ticket.wrapping_add(1).max(1);
+            b.view.ticket = self.overlays.badge_ticket;
+            let view = b.view;
+            self.emit_host(host, Event::RemoteBadge(Some(view)));
+        }
+    }
+
+    fn sync_badge(&mut self, host: Option<Host>, switching: bool) {
+        let old = self.overlays.badge_surface.take();
+        let next = if switching {
+            old.as_ref()
+                .map(|b| (b.host, b.generation, b.view.keyboard))
+        } else {
+            host.map(|h| (h, self.focus.epoch, self.hud_keyboard()))
+        }
+        .zip(self.overlays.badge);
+        if let Some(b) = &old {
+            if next.is_none_or(|((h, _, _), _)| h != b.host) {
+                self.emit_host(b.host, Event::RemoteBadge(None));
+            }
+        }
+        let Some(((host, generation, keyboard), badge)) = next else {
+            return;
+        };
+        let prior = old.filter(|b| {
+            b.host == host && b.generation == generation && b.view.badge.service == badge.service
+        });
+        if prior.is_none() {
+            self.overlays.badge_ticket = self.overlays.badge_ticket.wrapping_add(1).max(1);
+        }
+        let view = BadgeView {
+            badge,
+            keyboard,
+            ticket: self.overlays.badge_ticket,
+        };
+        if prior.as_ref().is_none_or(|b| b.view != view) {
+            self.emit_host(host, Event::RemoteBadge(Some(view)));
+        }
+        self.overlays.badge_surface = Some(BadgeSurface {
+            host,
+            generation,
+            view,
+            ready: prior.is_some_and(|b| b.ready),
+        });
+    }
+
     // Called only after the authenticated Editor / ManagementEditor checks.
     // A change of edge must move an otherwise static HUD without a sample tick.
     pub(super) fn editor_bounds(
@@ -359,7 +494,7 @@ impl Core {
         token: u64,
         edge: Option<KeyboardEdge>,
     ) -> Result<()> {
-        if !self.hud_enabled() || !role.is_builtin_app() {
+        if !self.observe_overlay_bounds() || !role.is_builtin_app() {
             return Ok(());
         }
         let Some(base) = self
@@ -431,7 +566,8 @@ impl Core {
             Some(view) if self.holding_overlay_source() && self.overlays.editor.is_some() => {
                 view.keyboard = self.overlays.hud.as_ref().and_then(|old| old.keyboard);
             }
-            Some(view) if view.keyboard.is_some() => {}
+            _ if self.observe_overlay_bounds()
+                && (self.holding_overlay_source() || self.hud_keyboard().is_some()) => {}
             _ => self.overlays.editor = None,
         }
         let changed = self.overlays.hud != next;
@@ -518,6 +654,7 @@ impl Core {
         if let Some(new) = next_hud.filter(|_| refresh == Refresh::Hud || prior_hud != next_hud) {
             self.emit_host(new, Event::Hud(self.overlays.hud.clone().map(Box::new)));
         }
+        self.sync_badge(host, switching);
         let next = host.filter(|_| self.overlays.directions.is_some());
         let prior = std::mem::replace(&mut self.overlays.direction_host, next);
         if let Some(old) = prior.filter(|old| Some(*old) != next) {
@@ -571,6 +708,7 @@ impl Core {
         // A cleanup acknowledgement must not immediately retry a failed show.
         // A fresh focus plan can reacquire it with the original deadline.
         self.overlays.rejected = Some(self.focus.epoch);
+        self.sync_badge(None, false);
         if let Some(host) = self.overlays.toast_host.take() {
             self.emit_banner(host, None)?;
         }
@@ -594,6 +732,14 @@ impl Core {
             self.sync_hud_host()?;
         }
         let old = Some(Host { role, epoch });
+        if self
+            .overlays
+            .badge_surface
+            .as_ref()
+            .is_some_and(|b| Some(b.host) == old)
+        {
+            self.overlays.badge_surface = None;
+        }
         if self.overlays.direction_host == old {
             self.overlays.direction_host = None;
         }
@@ -953,9 +1099,9 @@ mod tests {
             .is_none());
     }
 
-    #[test]
-    #[ignore = "requires isolated X11 and built Home, Shell and Switcher"]
-    fn sidebar_actor_keeps_one_banner_across_hosts_and_rejects_replaced_presses() -> Result<()> {
+    type Wait<'a> = &'a dyn Fn(&mut Core, fn(&Core) -> bool) -> Result<()>;
+
+    fn overlay_actor(check: impl FnOnce(Core, Wait<'_>) -> Result<()>) -> Result<()> {
         ensure!(enabled("WD_ISOLATED"), "isolated checks only");
         let dir = tempfile::tempdir()?;
         let (tx, signals) = crossbeam_channel::unbounded();
@@ -984,6 +1130,109 @@ mod tests {
             Ok(())
         };
         wait(&mut core, |c| c.focus.valid(c.focus.epoch, Role::Home))?;
+        check(core, &wait)
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home, Shell and Switcher"]
+    fn sidebar_actor_remote_badge_needs_both_shell_and_frame_evidence() -> Result<()> {
+        overlay_actor(|mut core, wait| {
+            let badge = RemoteBadge {
+                service: 1,
+                state: RemoteBadgeState::Waiting,
+                dock: HudDock::TopRight,
+            };
+            let home = core.focus.epoch;
+            core.theme.quiet = true;
+            core.ui.emit(Role::Home, Event::HomeTab(HomeTab::Library));
+            core.ui.emit(Role::Home, Event::Navigate(Nav::Search));
+            // Enable while an unmanaged editor already owns its local keyboard.
+            core.set_remote_badge(Some(badge))?;
+            assert!(!core.remote_badge_ready(1));
+            wait(&mut core, |c| {
+                c.remote_badge_ready(1) && c.hud_keyboard() == Some(KeyboardEdge::Bottom)
+            })?;
+            assert!(!core.hud_enabled() && !core.has_internal_editor());
+            assert!(core.focus.valid(home, Role::Home) && core.focus.passive_shell_visible());
+            let surface = core.overlays.badge_surface.as_ref().unwrap();
+            let shell = surface.host;
+            let ticket = surface.view.ticket;
+            assert_eq!(shell.role, Role::Shell);
+            for key in [Nav::Down, Nav::Down, Nav::Right, Nav::Right, Nav::A] {
+                core.ui.emit(Role::Home, Event::Navigate(key));
+            }
+            wait(&mut core, |c| {
+                c.overlays.badge_surface.as_ref().unwrap().view.keyboard == Some(KeyboardEdge::Top)
+            })?;
+            core.set_hud_enabled(true)?;
+            core.set_hud_enabled(false)?;
+            assert!(core.remote_badge_ready(1));
+            core.ui.emit(Role::Home, Event::Navigate(Nav::B));
+            wait(&mut core, |c| c.hud_keyboard().is_none())?;
+            core.ui.emit(Role::Home, Event::Navigate(Nav::B));
+            core.set_remote_badge(Some(RemoteBadge {
+                state: RemoteBadgeState::Active,
+                dock: HudDock::BottomLeft,
+                ..badge
+            }))?;
+            assert!(core.remote_badge_ready(1));
+            assert_eq!(core.overlays.badge_ticket, ticket);
+            core.set_remote_badge(Some(RemoteBadge {
+                service: 2,
+                ..badge
+            }))?;
+            core.badge_presented(shell.role, shell.epoch, 1, ticket, true);
+            core.badge_presented(
+                shell.role,
+                shell.epoch + 1,
+                2,
+                core.overlays.badge_ticket,
+                true,
+            );
+            assert!(!core.remote_badge_ready(1) && !core.remote_badge_ready(2));
+            wait(&mut core, |c| c.remote_badge_ready(2))?;
+            core.layer(Role::Shell, false)?;
+            assert!(!core.remote_badge_ready(2));
+            wait(&mut core, |c| {
+                c.focus.valid(c.focus.epoch, Role::Shell) && c.remote_badge_ready(2)
+            })?;
+            core.return_from_layer()?;
+            wait(&mut core, |c| {
+                c.focus.valid(c.focus.epoch, Role::Home) && c.remote_badge_ready(2)
+            })?;
+            assert_eq!(core.overlay_host(), Some(shell));
+            assert!(core.focus.passive_shell_visible());
+            core.home_shortcut()?;
+            wait(&mut core, |c| {
+                c.focus.valid(c.focus.epoch, Role::Switcher) && c.remote_badge_ready(2)
+            })?;
+            let surface = core.overlays.badge_surface.as_ref().unwrap();
+            let host = surface.host;
+            assert_eq!(host.role, Role::Switcher);
+            let id = surface.view.ticket;
+            core.badge_presented(host.role, host.epoch, 2, id, false);
+            core.badge_presented(host.role, host.epoch, 2, id, true);
+            assert!(!core.remote_badge_ready(2));
+            core.overlay_disconnected(host.role, host.epoch)?;
+            core.badge_presented(host.role, host.epoch, 2, id, true);
+            assert!(!core.remote_badge_ready(2));
+            core.sync_overlays()?;
+            wait(&mut core, |c| c.remote_badge_ready(2))?;
+            core.overlay_rejected()?;
+            assert!(!core.remote_badge_ready(2));
+            core.set_remote_badge(None)?;
+            assert!(!core.overlays.needed());
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home, Shell and Switcher"]
+    fn sidebar_actor_keeps_one_banner_across_hosts_and_rejects_replaced_presses() -> Result<()> {
+        overlay_actor(banner_actor)
+    }
+
+    fn banner_actor(mut core: Core, wait: Wait<'_>) -> Result<()> {
         let home = core.focus.epoch;
         // A fast sequence may end before the cold host even registers.
         // Its late Online and map replies must not restore stale progress.

@@ -178,7 +178,15 @@ fn directions_are_passive_and_use_the_painted_hud_bounds() {
             width: 214.,
             height: 216.,
         };
-        let panel = place_directions(area.clone(), hud.clone(), 228., 240.);
+        let panel = place_directions(
+            area.clone(),
+            HudPlacement {
+                hud: hud.clone(),
+                ..Default::default()
+            },
+            228.,
+            240.,
+        );
         assert_eq!((panel.width, panel.height), (228., 240.));
         for obstacle in [&area.notice, &area.volume, &hud] {
             assert!(!intersects(&panel, obstacle));
@@ -645,4 +653,111 @@ fn sidebar_releases_inactive_close_targets_and_clears_popups_from_all_corners() 
             }
         }
     }
+}
+
+#[test]
+fn two_docks_have_one_order_and_never_overlap_the_nine_live_close_buttons() {
+    for i in 0..16 {
+        let mut area = HudArea {
+            badge: true,
+            right: i & 1 != 0,
+            bottom: i & 2 != 0,
+            badge_right: i & 4 != 0,
+            badge_bottom: i & 8 != 0,
+            ..upper_right()
+        };
+        let pair = layout(area.clone());
+        let same = i % 4 == i / 4;
+        assert_eq!(
+            pair.hud,
+            place(HudArea {
+                badge: false,
+                ..area.clone()
+            })
+        );
+        assert!(!intersects(&pair.hud, &pair.badge));
+        if same {
+            assert_eq!(
+                pair.hud.y - pair.badge.y,
+                if area.bottom { 40. } else { -40. }
+            );
+        }
+        let single = layout(HudArea {
+            panel_width: 0.,
+            panel_height: 0.,
+            ..area.clone()
+        });
+        assert_eq!(single.badge.x, if area.badge_right { 840. } else { 8. });
+        assert_eq!(single.badge.y, if area.badge_bottom { 500. } else { 8. });
+        area.controls = HudRect {
+            x: 274.,
+            y: 12.,
+            width: 38.,
+            height: 38.,
+        };
+        area.pitch = 237.;
+        area.column_pitch = 304.;
+        area.close_mask = 511;
+        let grid = layout(area.clone());
+        for n in 0..9 {
+            let button = HudRect {
+                x: 274. + (n % 3) as f32 * 304.,
+                y: 12. + (n / 3) as f32 * 237.,
+                ..area.controls
+            };
+            for panel in [&grid.hud, &grid.badge] {
+                assert!(panel.width > 0. && !intersects(panel, &button));
+            }
+        }
+        let direction = place_directions(area, grid.clone(), 220., 216.);
+        assert!(!intersects(&direction, &grid.hud) && !intersects(&direction, &grid.badge));
+    }
+}
+
+#[test]
+fn badge_never_shrinks_below_the_compact_icon_and_splits_on_narrow_surfaces() {
+    let mut area = HudArea {
+        badge: true,
+        badge_right: true,
+        panel_width: 550.,
+        ..upper_right()
+    };
+    let mut motion = Vec::new();
+    for x in 0..=402 {
+        area.side = x as f32;
+        area.sidebar_progress = area.side / 402.;
+        let pair = layout(area.clone());
+        assert!(!intersects(&pair.hud, &pair.badge));
+        assert_eq!(pair.badge.width, 112.);
+        assert!(pair.badge.x + pair.badge.width <= 960. - area.side - GAP);
+        motion.push(pair);
+    }
+    assert_eq!(motion.last().unwrap().hud.width, 542.);
+    for pair in motion.into_iter().rev() {
+        area.sidebar_progress = area.side / 402.;
+        assert_eq!(layout(area.clone()), pair);
+        area.side -= 1.;
+    }
+    let mut area = HudArea {
+        badge: true,
+        badge_right: true,
+        bottom: true,
+        badge_bottom: true,
+        feedback: HudRect {
+            x: 552.,
+            y: 421.,
+            width: 408.,
+            height: 56.,
+        },
+        ..upper_right()
+    };
+    let pair = layout(area.clone());
+    assert_eq!(pair.hud.y, 500.);
+    assert!(pair.badge.y + pair.badge.height <= area.feedback.y - GAP);
+    area.panel_width = 0.;
+    area.panel_height = 0.;
+    area.side = 890.;
+    assert_eq!(layout(area.clone()).badge.width, 38.);
+    area.side = 910.;
+    assert_eq!(layout(area).badge.width, 0.);
 }

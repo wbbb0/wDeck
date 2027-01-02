@@ -292,8 +292,19 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     };
     let app = factory(role)?;
     let w = Deck::new()?;
-    w.on_hud_position(hud::place);
+    w.on_hud_position(hud::layout);
     w.on_direction_position(hud::place_directions);
+    if role.is_layer() {
+        w.on_badge_changed(|| {
+            let _ = slint::invoke_from_event_loop(|| {
+                RT.with(|slot| {
+                    if let Some(rt) = slot.borrow_mut().as_mut() {
+                        rt.c.check_badge();
+                    }
+                })
+            });
+        });
+    }
     if role.is_builtin_app() {
         w.on_capture_cover_changed(|| {
             RT.with(|slot| {

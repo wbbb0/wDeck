@@ -310,11 +310,90 @@ fn frontend_actor_bridge_projections() -> Result<()> {
     warning.cursor_request = 1;
     let mut fixtures = serde_json::json!({"hub":hub,"install":install,"blocked":blocked,"resume":resume,"warning":warning,
         "recovery":recovery,"discard":discard,"components":components,"repair":repair});
+    maintenance_projections(&mut core, &mut fixtures)?;
     steam_projections(&mut core, &mut fixtures)?;
     armada_projections(&mut core, &mut fixtures)?;
     if let Some(path) = std::env::var_os("WD_CENTER_FIXTURE") {
         fs::write(path, serde_json::to_vec(&fixtures)?)?;
     }
+    Ok(())
+}
+
+fn maintenance_projections(core: &mut Core, fixtures: &mut serde_json::Value) -> Result<()> {
+    let current = "wd-7-0123456789ab";
+    let target = "wd-8-123456789abc";
+    let mut state = serde_json::json!({"selected": current, "active": current, "channel":"stable",
+        "maintenance": {"armada-update":"setup", "power":"setup", "desktop_kit":false}});
+    core.managed = false;
+    core.updater.frontend.status = Some(serde_json::from_value(state.clone())?);
+    let components = core.update_page(&Screen::Components);
+    let link = components.field("component.maintenance").unwrap();
+    assert_eq!(link.control, Control::Link);
+    assert_eq!(link.label, "完成设置");
+    assert!(components.field("component.plasma").is_none());
+    assert_eq!(
+        core.update_page(&Screen::Hub)
+            .field("updates.components")
+            .unwrap()
+            .value,
+        link.label
+    );
+    fixtures["setupLink"] = serde_json::to_value(components)?;
+    let setup = core.update_page(&Screen::Maintenance);
+    assert_eq!(setup.field("maintenance.armada").unwrap().value, "待配置");
+    assert_eq!(setup.field("maintenance.power").unwrap().value, "待配置");
+    assert!(setup
+        .field("maintenance.kit")
+        .unwrap()
+        .detail
+        .contains("取得"));
+    assert!(!setup
+        .field("maintenance.desktop")
+        .unwrap()
+        .detail
+        .contains("进入桌面"));
+    assert!(setup
+        .fields
+        .iter()
+        .all(|f| f.control == Control::Read || f.key == "cancel"));
+    fixtures["setup"] = serde_json::to_value(setup)?;
+
+    state["prepared"] = target.into();
+    state["maintenance"] = serde_json::json!({"power":"update","desktop_kit":true});
+    core.updater.frontend.status = Some(serde_json::from_value(state.clone())?);
+    let changed = core.update_page(&Screen::Maintenance);
+    assert_eq!(changed.title, "更新系统组件");
+    assert_eq!(changed.field("maintenance.power").unwrap().value, "有更新");
+    assert!(changed.field("maintenance.armada").is_none());
+    let kit = changed.field("maintenance.kit").unwrap();
+    assert_eq!(kit.value, target);
+    assert!(kit.detail.contains("独立核验"));
+    fixtures["setupChanged"] = serde_json::to_value(changed)?;
+
+    state["maintenance"] =
+        serde_json::json!({"armada-update":"repair","power":"review","desktop_kit":true});
+    core.updater.frontend.status = Some(serde_json::from_value(state.clone())?);
+    let repair = core.update_page(&Screen::Maintenance);
+    assert_eq!(repair.title, "修复系统组件");
+    assert_eq!(repair.field("maintenance.power").unwrap().value, "待核实");
+    assert_eq!(repair.field("maintenance.armada").unwrap().value, "需修复");
+    fixtures["setupRepair"] = serde_json::to_value(repair)?;
+    state["maintenance"] = serde_json::json!({"power":"review","desktop_kit":false});
+    core.updater.frontend.status = Some(serde_json::from_value(state.clone())?);
+    let review = core.update_page(&Screen::Maintenance);
+    assert_eq!(review.title, "核对系统组件");
+    assert!(review.field("maintenance.approval").is_none());
+    fixtures["setupReview"] = serde_json::to_value(review)?;
+    state["maintenance"] = serde_json::Value::Null;
+    core.updater.frontend.status = Some(serde_json::from_value(state)?);
+    assert!(core
+        .update_page(&Screen::Components)
+        .field("component.maintenance")
+        .is_none());
+    let stale = core.update_page(&Screen::Maintenance);
+    assert_eq!(stale.fields.len(), 1);
+    assert_eq!(stale.fields[0].key, "cancel");
+    fixtures["setupStale"] = serde_json::to_value(stale)?;
     Ok(())
 }
 
@@ -847,6 +926,55 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_setup_link_without_shortcut_returns_to_caller_after_advice_expires() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    let home = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(home.path())?, false, tx, updates)?;
+    core.theme.reduced = true;
+    present_actor(&mut core, Role::Home)?;
+    core.open(Role::Home, Route::System)?;
+    let settings = present_actor(&mut core, SETTINGS)?;
+    core.managed = false;
+    assert!(!core.shortcut_supported());
+    core.updater.frontend.status = Some(serde_json::from_value(serde_json::json!({
+        "selected":"fixture-a","active":"fixture-a","channel":"stable",
+        "maintenance":{"power":"setup","desktop_kit":false}
+    }))?);
+    core.open_updates(updater::Destination::Components)?;
+    present_updates(&mut core)?;
+    let component = core.pages.tool_entry(UPDATES).unwrap();
+    assert!(core.at_management_landing(UPDATES));
+    assert_eq!(page(&core).cursor, "component.maintenance");
+    let old = page(&core).revision;
+    press(&mut core, "component.maintenance")?;
+    assert_eq!(
+        core.pages.view(UPDATES),
+        Some(View::Updates(Screen::Maintenance))
+    );
+    assert!(!core.at_management_landing(UPDATES));
+    core.updater.frontend.status = None;
+    core.render_page(UPDATES)?;
+    assert!(page(&core).field("maintenance.kit").is_none());
+    assert!(core
+        .pages
+        .authorize(UPDATES, old, "component.maintenance", "")
+        .is_none());
+    let detail = page(&core).revision;
+    core.back(UPDATES)?;
+    core.tool_return(UPDATES, detail, Some(component))?;
+    assert!(core.at_management_landing(UPDATES));
+    assert!(page(&core).field("component.maintenance").is_none());
+    let revision = page(&core).revision;
+    core.back(UPDATES)?;
+    core.tool_return(UPDATES, revision, None)?;
+    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
 fn frame_actor_direct_component_returns_after_children_and_can_be_cancelled() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"));
     let home = tempfile::tempdir()?;
@@ -868,7 +996,7 @@ fn frame_actor_direct_component_returns_after_children_and_can_be_cancelled() ->
     core.managed = true;
     core.updater.shortcut = updater::shortcut::State::Incomplete;
     core.refresh_shortcut_warning()?;
-    core.open_updates(updater::Destination::Components)?;
+    core.open_updates(updater::Destination::Shortcut)?;
     let task = present_updates(&mut core)?;
     let component = core.pages.tool_entry(UPDATES).unwrap();
     assert!(core.at_management_landing(UPDATES));
@@ -905,7 +1033,7 @@ fn frame_actor_direct_component_returns_after_children_and_can_be_cancelled() ->
         .is_none());
     // A fresh, explicit visit into a previously parked Updates stack gets
     // its own landing. Choosing the card manually clears it.
-    core.open_updates(updater::Destination::Components)?;
+    core.open_updates(updater::Destination::Shortcut)?;
     assert_eq!(present_updates(&mut core)?, task);
     assert_eq!(page(&core).cursor, "component.plasma");
     assert!(page(&core).cursor_request > first_cursor);

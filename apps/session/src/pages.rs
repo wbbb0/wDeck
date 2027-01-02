@@ -1091,10 +1091,16 @@ impl Core {
         Ok(())
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
-        self.push_with_movement(role, view, SettingsMove::Push)
+        self.push_with_movement(role, view, SettingsMove::Push, None)
     }
 
-    fn push_with_movement(&mut self, role: Role, view: View, movement: SettingsMove) -> Result<()> {
+    fn push_with_movement(
+        &mut self,
+        role: Role,
+        view: View,
+        movement: SettingsMove,
+        cursor: Option<&str>,
+    ) -> Result<()> {
         ensure!(
             view != View::Hidden || role == Role::Home,
             "wrong hidden games host"
@@ -1166,14 +1172,11 @@ impl Core {
             }
             self.pages.retire_device(role);
         }
-        let cursor = if let View::Updates(screen) = &view {
+        if let View::Updates(screen) = &view {
             if added || movement == SettingsMove::Open {
                 self.probe_updates(screen);
             }
-            update_center::landing_cursor(screen, movement)
-        } else {
-            None
-        };
+        }
         let start_scan = view == View::Disk(disk::Screen::Overview) && !self.disk.active;
         let result = if start_scan {
             self.scan_disk(false).and_then(|()| self.render_page(role))
@@ -2390,7 +2393,7 @@ impl Core {
                 match self.monitor.warnings.action(key) {
                     Some(warnings::Action::Switcher) => self.toggle(Role::Switcher),
                     Some(warnings::Action::Components) => {
-                        self.open_updates(updater::Destination::Components)
+                        self.open_updates(updater::Destination::Shortcut)
                     }
                     Some(warnings::Action::Proxy(generation, action)) => {
                         self.proxy_warning_action(generation, action, revision)

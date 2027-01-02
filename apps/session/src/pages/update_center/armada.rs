@@ -38,6 +38,18 @@ pub(super) fn reboot_note(local: &wdeck_device::armada::Local) -> String {
 }
 
 impl Core {
+    pub(super) fn update_desktop_available(&self) -> bool {
+        let u = &self.updater;
+        u.armada_service.desktop_available
+            && u.writable
+            && !u.unverified_deployment()
+            && !u.armada_locked()
+            && !u.system_busy()
+            && self.managed
+            && !wdeck_launcher::gamescope_x86()
+            && !self.power_blocked("desktop")
+    }
+
     pub(super) fn armada_summary(&self) -> &'static str {
         let u = &self.updater;
         if u.active() {
@@ -110,15 +122,7 @@ impl Core {
                 );
                 if !space {
                     field = field.note("存储空间不足");
-                } else if !l.helper.ready()
-                    && u.armada_service.desktop_available
-                    && u.writable
-                    && !u.unverified_deployment()
-                    && !u.system_busy()
-                    && self.managed
-                    && !wdeck_launcher::gamescope_x86()
-                    && !self.power_blocked("desktop")
-                {
+                } else if !l.helper.ready() && self.update_desktop_available() {
                     field = field.note("在电源菜单选择「进入桌面」，再打开 Armada Tools");
                 }
                 page.push(field);

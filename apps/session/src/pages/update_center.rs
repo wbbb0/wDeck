@@ -11,12 +11,6 @@ mod steam;
 const UPDATE_BUSY: &str = "请退出游戏和 Steam，并等待其他任务完成";
 const REBOOT_UNVERIFIED: &str = "待重启的系统版本尚未核实";
 
-// The warning is the only external component destination. Ordinary visits
-// and refreshes retain the cursor managed by the client.
-pub(super) fn landing_cursor(screen: &Screen, movement: SettingsMove) -> Option<&'static str> {
-    (*screen == Screen::Components && movement == SettingsMove::Open).then_some("component.plasma")
-}
-
 fn channel(value: &str) -> &str {
     match value {
         "beta" => "Beta",
@@ -159,7 +153,12 @@ impl Core {
                 self.management.decline_destination(UPDATES);
                 Destination::Resume
             }
-            Destination::Components if !self.shortcut_supported() => {
+            Destination::Components if self.maintenance_label().is_none() => {
+                self.management.decline_destination(UPDATES);
+                self.inform("系统组件状态已变化，请重新查看组件详情");
+                Destination::Resume
+            }
+            Destination::Shortcut if !self.shortcut_supported() => {
                 self.management.decline_destination(UPDATES);
                 self.inform("桌面入口已不可用");
                 Destination::Resume
@@ -199,7 +198,7 @@ impl Core {
             Destination::Armada | Destination::Work(_) => Screen::Armada,
             Destination::Steam => Screen::Steam,
             Destination::Frontend => Screen::Frontend,
-            Destination::Components => Screen::Components,
+            Destination::Components | Destination::Shortcut => Screen::Components,
             Destination::Banana => {
                 if matches!(current, Some(View::Updates(Screen::Banana(..)))) {
                     return self.render_page(UPDATES);
@@ -216,14 +215,21 @@ impl Core {
         {
             self.schedule_switch_link();
         }
-        if target != Destination::Components && current == Some(View::Updates(screen.clone())) {
+        // Only the initial external visit requests a cursor. Local pushes,
+        // refreshes and returning from children retain the client's focus.
+        let cursor = match target {
+            Destination::Shortcut => Some("component.plasma"),
+            Destination::Components => Some("component.maintenance"),
+            _ => None,
+        };
+        if cursor.is_none() && current == Some(View::Updates(screen.clone())) {
             self.probe_updates(&screen);
             return self.render_page(UPDATES);
         }
         if screen != Screen::Hub && current.is_none() {
             self.probe_updates(&Screen::Hub);
         }
-        self.open_tool_step(UPDATES, View::Updates(screen.clone()))?;
+        self.open_tool_step(UPDATES, View::Updates(screen.clone()), cursor)?;
         if let (
             Destination::Runner {
                 install,
@@ -332,7 +338,9 @@ impl Core {
             let mut field = Field::new("updates.components", "组件详情")
                 .child()
                 .section("管理");
-            if self.shortcut_supported()
+            if let Some(label) = self.maintenance_label() {
+                field = field.value(label);
+            } else if self.shortcut_supported()
                 && u.shortcut == crate::updater::shortcut::State::Incomplete
             {
                 field = field.value("桌面入口不完整");
@@ -680,6 +688,7 @@ impl Core {
             }
             Screen::Frontend => self.frontend_page(),
             Screen::Components => self.component_page(),
+            Screen::Maintenance => self.maintenance_page(),
             Screen::Shortcut(state) => self.shortcut_confirm(*state),
             Screen::FrontendNotes => {
                 let mut page = Page::new("updates.frontend.notes", "wDeck 更新说明").style(Style::Reader);

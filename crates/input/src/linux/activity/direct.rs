@@ -27,7 +27,7 @@ impl Node {
     }
 }
 type Registry = BTreeMap<PathBuf, Node>;
-type Inventory = (ActivityCoverage, Registry);
+type Inventory = (ActivityCoverage, Registry, Vec<ProxySource>);
 
 pub(super) fn channel() -> (mpsc::SyncSender<Inventory>, Direct) {
     let (tx, rx) = mpsc::sync_channel(1);
@@ -37,6 +37,7 @@ pub(super) fn channel() -> (mpsc::SyncSender<Inventory>, Direct) {
             rx,
             fds: Vec::new(),
             nodes: BTreeMap::new(),
+            proxy: Vec::new(),
             coverage: None,
             observation: Observation::default(),
             idle_at: Instant::now(),
@@ -47,6 +48,7 @@ pub(super) fn channel() -> (mpsc::SyncSender<Inventory>, Direct) {
 pub(in crate::linux) struct Direct {
     rx: Receiver<Inventory>,
     nodes: Registry,
+    proxy: Vec<ProxySource>,
     fds: Vec<libc::pollfd>,
     coverage: Option<ActivityCoverage>,
     pub(in crate::linux) observation: Observation,
@@ -66,9 +68,10 @@ impl Direct {
     ) {
         let mut state = Observation::default();
         let mut changed = false;
-        if let Ok((coverage, mut nodes)) = self.rx.try_recv() {
+        if let Ok((coverage, mut nodes, proxy)) = self.rx.try_recv() {
             nodes.retain(|path, _| !devices.observing(path));
-            changed = nodes.len() != self.nodes.len()
+            changed = self.proxy != proxy
+                || nodes.len() != self.nodes.len()
                 || nodes.iter().any(|(p, n)| {
                     self.nodes
                         .get(p)
@@ -78,6 +81,7 @@ impl Direct {
             self.fds.clear();
             self.fds.extend(nodes.values().map(|n| readable(n.fd)));
             self.nodes = nodes;
+            self.proxy = proxy;
             self.coverage = Some(coverage);
         }
         let Some(coverage) = self.coverage else {
@@ -302,6 +306,19 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_inventory_distinguishes_replacement_and_loss_from_renumbered_order() {
+        let first = "source event2 /sys/devices/fixture/input/input2/event2 7 11 15\n";
+        let second = "source event5 /sys/devices/fixture/input/input5/event5 7 22 23\n";
+        let original = parse_proxy_sources(&format!("{first}{second}")).unwrap();
+        assert!(original == parse_proxy_sources(&format!("{second}{first}")).unwrap());
+        assert!(original != parse_proxy_sources(first).unwrap());
+        assert!(
+            original
+                != parse_proxy_sources(&format!("{first}{second}").replace("22 23", "24 23"))
+                    .unwrap()
+        );
+    }
     #[test]
     fn remote_observer_keeps_other_contacts_and_axis_hysteresis() {
         let mut levels = Levels::default();

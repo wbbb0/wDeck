@@ -229,6 +229,14 @@ impl Engine {
         self.routing.pad.any_foreground
     }
 
+    pub(super) fn touching(&self) -> bool {
+        self.routing
+            .contacts
+            .iter()
+            .flatten()
+            .any(|(c, _)| matches!(c.kind, ContactKind::Touch(_)))
+    }
+
     pub(super) fn bottom_owner(&self) -> Option<InputOwner> {
         self.routing.routes.as_ref().map_or(Some(LEGACY), |r| {
             r.resolve(InputMask::TOUCH, Screen::Bottom, None)

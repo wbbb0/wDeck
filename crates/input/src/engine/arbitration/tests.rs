@@ -278,3 +278,155 @@ fn queue_merges_only_adjacent_compatible_deltas_and_overflow_revokes_the_connect
         .submit(s.epoch(), 201, Action::Click(Mouse::Right))
         .is_err());
 }
+
+#[test]
+fn diagonal_excursion_and_return_in_one_batch_cancel_queued_output() {
+    let mut s = Sim::new(Host::External);
+    s.tick(
+        0,
+        vec![Ok(PhysicalEvent::Connect {
+            info: DeviceInfo {
+                id: 1,
+                name: "stick".into(),
+                path: "stick".into(),
+                buttons: Button::ALL.to_vec(),
+                axes: Axis::ALL.to_vec(),
+            },
+            held: vec![],
+            axes: [0.0; 6],
+        })],
+    );
+    s.tick(3000, vec![]);
+    let old = s.epoch();
+    let blocked = s.submit(1, Action::Click(Mouse::Middle));
+    let config = s.engine.preset.stick_for_layer(0, false);
+    let v = 0.8 * (config.deadzone + config.hysteresis);
+    let axis = |axis, normalized| {
+        Ok(PhysicalEvent::Axis {
+            device: 1,
+            axis,
+            normalized,
+            raw: 0,
+        })
+    };
+    s.tick(
+        0,
+        vec![
+            axis(Axis::LeftX, v),
+            axis(Axis::LeftY, v),
+            axis(Axis::LeftX, 0.),
+            axis(Axis::LeftY, 0.),
+        ],
+    );
+    assert_eq!(blocked.try_recv().unwrap(), Outcome::Rejected);
+    assert_eq!(s.epoch(), 0);
+    s.tick(2999, vec![]);
+    assert_eq!(s.epoch(), 0);
+    s.tick(1, vec![]);
+    assert_ne!(s.epoch(), old);
+    assert_ne!(s.epoch(), 0);
+    let drift = s.submit(2, Action::Click(Mouse::Middle));
+    s.tick(
+        0,
+        vec![
+            axis(Axis::LeftX, v),
+            axis(Axis::LeftY, 0.),
+            axis(Axis::LeftX, 0.),
+        ],
+    );
+    assert_eq!(drift.try_recv().unwrap(), Outcome::Sent);
+}
+
+#[test]
+fn incomplete_reports_revoke_editor_and_drag_before_waiting_for_order() {
+    let mut s = Sim::new(Host::Internal { editor: 5 });
+    s.now = Instant::now();
+    let old = s.epoch();
+    let text = s.submit(1, Action::Text("x".into()));
+    s.tick(0, vec![]);
+    let offer = s.control.take_editor_offer().unwrap();
+    s.obs.pending = true;
+    s.tick(1, vec![]);
+    assert!(s.control.editor_text(offer).is_none());
+    assert_eq!(text.try_recv().unwrap(), Outcome::Rejected);
+    assert_eq!(s.epoch(), 0);
+    assert!(s.control.local_held());
+    s.tick(1, vec![]);
+    assert_eq!(s.epoch(), 0);
+    s.obs.pending = false;
+    s.tick(0, vec![]);
+    assert_ne!(s.epoch(), 0);
+    assert_ne!(s.epoch(), old);
+    let down = s.submit(2, Action::Button(Mouse::Left, true));
+    s.tick(0, vec![]);
+    assert_eq!(down.try_recv().unwrap(), Outcome::Sent);
+    let blocked = s.submit(3, Action::Move(3, 1));
+    s.obs.pending = true;
+    s.tick(0, vec![]);
+    assert_eq!(blocked.try_recv().unwrap(), Outcome::Rejected);
+    assert_eq!(s.epoch(), 0);
+    assert!(s.engine.holds.is_empty());
+    assert!(!s.engine.effects.is_empty());
+    s.obs.pending = false;
+    s.obs.activity = true;
+    s.tick(0, vec![]);
+    assert_eq!(s.control.status().reason, Reason::Local);
+    s.tick(2999, vec![]);
+    assert_eq!(s.epoch(), 0);
+    s.tick(1, vec![]);
+    assert_ne!(s.epoch(), 0);
+}
+
+#[test]
+fn simulated_worker_releases_drag_on_cancel_and_shutdown() {
+    let (worker, _physical, output) = spawn_simulated().unwrap();
+    let timeout = Duration::from_secs(4);
+    let control = worker.commands.remote();
+    control.configure(true, 4, Some(target(Host::External)));
+    let tx = control.sender(4);
+    worker
+        .send(InputCommand::BeginFocus {
+            generation: 3,
+            seat_sequence: None,
+        })
+        .unwrap();
+    worker
+        .send(InputCommand::ConfirmFocus {
+            generation: 3,
+            seat_sequence: None,
+            target: Target::Ui { window: 100 },
+            preset: Preset::desktop(),
+            keyboard_capture: None,
+        })
+        .unwrap();
+    let press = || {
+        let start = Instant::now();
+        while tx.status().epoch == 0 {
+            assert!(start.elapsed() < timeout);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let check = |down| {
+        assert_eq!(
+            output.recv_timeout(timeout).unwrap(),
+            OutputEvent::Button(OutputButton::Mouse(MouseButton::Left), down)
+        )
+    };
+    for seq in [1, 2] {
+        press();
+        let submit = tx
+            .submit(tx.status().epoch, seq, Action::Button(Mouse::Left, true))
+            .unwrap();
+        check(true);
+        assert_eq!(submit.recv_timeout(timeout).unwrap(), Outcome::Sent);
+        if seq == 1 {
+            tx.cancel();
+            check(false);
+        }
+    }
+    worker.send(InputCommand::Shutdown).unwrap();
+    worker.thread.join().unwrap();
+    check(false);
+    assert_eq!(control.status().epoch, 0);
+    assert!(control.local_held());
+}

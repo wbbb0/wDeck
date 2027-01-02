@@ -54,7 +54,7 @@ impl Context {
             return None;
         };
         (self.role.is_management()
-            && !self.frame.pending()
+            && self.frame.input_open()
             && self.management_current(*revision)
             && self.w.get_editing()
             && self.w.get_active()
@@ -156,6 +156,78 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_text_input_replaces_selection_and_reports_the_actual_utf8_caret() {
+        use slint::platform::{
+            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+            Platform, WindowAdapter, WindowEvent,
+        };
+        use std::{cell::Cell, rc::Rc};
+        struct Headless;
+        impl Platform for Headless {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+            }
+        }
+        slint::platform::set_platform(Box::new(Headless)).unwrap();
+        let w = Deck::new().unwrap();
+        w.window().set_size(slint::PhysicalSize::new(1200, 675));
+        w.set_role("settings".into());
+        w.set_active(true);
+        w.set_value("old".into());
+        w.set_editing(true);
+        w.show().unwrap();
+        w.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let done = Rc::new(Cell::new(0));
+        let ready = Rc::new(Cell::new(false));
+        let live = ready.clone();
+        let win = w.as_weak();
+        let count = done.clone();
+        w.on_deliver(move |id, a, b, accept| {
+            let w = win.unwrap();
+            live.set(accept);
+            if !accept {
+                return -1;
+            }
+            let add = match id {
+                1 => "甲🧭!",
+                2 => "乙",
+                _ => panic!("composition was not blocked"),
+            };
+            let (value, pos) = replacement(w.get_value().as_str(), a, b, add, 10).unwrap();
+            w.set_value(value.as_str().into());
+            pos
+        });
+        w.on_delivered(move |id, ok| {
+            assert!(ok);
+            count.set(id);
+        });
+        let flush = || {
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+            }
+        };
+        flush();
+        w.set_insertion(1);
+        flush();
+        assert!(ready.get());
+        assert_eq!(done.get(), 1);
+        assert_eq!(w.get_value().as_str(), "甲🧭!");
+        w.set_insertion(2);
+        flush();
+        assert_eq!(done.get(), 2);
+        assert_eq!(w.get_value().as_str(), "甲🧭!乙");
+        w.set_word_bar(WordBar {
+            spelling: "ni".into(),
+            ..Default::default()
+        });
+        w.set_insertion(3);
+        flush();
+        assert!(!ready.get());
+        assert_eq!(done.get(), 2);
+        assert_eq!(w.get_value().as_str(), "甲🧭!乙");
+    }
     #[test]
     fn replacement_uses_utf8_offsets_and_field_character_limit() {
         assert_eq!(

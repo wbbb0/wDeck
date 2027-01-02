@@ -68,20 +68,23 @@ impl Monitor {
                         })
                         .unwrap_or_default();
                     if remote {
-                        let (uncovered, matched) = scan(&mut nodes, &proxy, direct::Node::new);
+                        let (uncovered, matched, verified) =
+                            scan(&mut nodes, &proxy, direct::Node::new);
                         let coverage = ActivityCoverage {
                             observed_at: scanned,
-                            reliable: uncovered.is_empty() && (!nodes.is_empty() || matched != 0),
+                            reliable: uncovered.is_empty()
+                                && verified == proxy.len()
+                                && (!nodes.is_empty() || matched != 0),
                             direct: !nodes.is_empty(),
                             proxy: matched != 0,
                         };
-                        if registry.try_send((coverage, nodes.clone())).is_ok() {
+                        if registry.try_send((coverage, nodes.clone(), proxy)).is_ok() {
                             if let Some(wake) = &wake {
                                 wake.notify();
                             }
                         }
                     } else {
-                        let (uncovered, matched) = scan(&mut devices, &proxy, |raw| raw);
+                        let (uncovered, matched, _) = scan(&mut devices, &proxy, |raw| raw);
                         proxied = matched != 0;
                         reliable = uncovered.is_empty();
                         let coverage = (uncovered, devices.len(), matched);
@@ -207,12 +210,13 @@ fn scan<T: AsRawFd>(
     devices: &mut BTreeMap<PathBuf, T>,
     proxy: &[ProxySource],
     attach: impl Fn(RawDevice) -> T,
-) -> (BTreeSet<PathBuf>, usize) {
+) -> (BTreeSet<PathBuf>, usize, usize) {
     let mut uncovered = BTreeSet::new();
     let mut matched = 0;
+    let mut verified = 0;
     let Ok(entries) = fs::read_dir("/sys/class/input") else {
         uncovered.insert(PathBuf::from("/sys/class/input"));
-        return (uncovered, matched);
+        return (uncovered, matched, verified);
     };
     let mut present = std::collections::BTreeSet::new();
     for entry in entries {
@@ -241,6 +245,11 @@ fn scan<T: AsRawFd>(
             uncovered.insert(entry.path());
             continue;
         };
+        // Account for every member of the lease, including sensor nodes
+        // that need neither an input observer nor a proxy activity signal.
+        let node = Path::new("/dev/input").join(entry.file_name());
+        let proxied = proxy.iter().any(|source| source.matches(&node, &sys));
+        verified += usize::from(proxied);
         // Avoid opening accelerometers and I2C sensors on the input path.
         if !has_keys
             && !has_relative
@@ -251,8 +260,7 @@ fn scan<T: AsRawFd>(
         {
             continue;
         }
-        let node = Path::new("/dev/input").join(entry.file_name());
-        if proxy.iter().any(|source| source.matches(&node, &sys)) {
+        if proxied {
             matched += 1;
             devices.remove(&node);
             continue;
@@ -284,9 +292,10 @@ fn scan<T: AsRawFd>(
         devices.insert(node, attach(raw));
     }
     devices.retain(|node, _| present.contains(node));
-    (uncovered, matched)
+    (uncovered, matched, verified)
 }
 
+#[derive(PartialEq, Eq)]
 struct ProxySource {
     node: PathBuf,
     sys: PathBuf,
@@ -345,6 +354,7 @@ fn parse_proxy_sources(value: &str) -> Option<Vec<ProxySource>> {
             return None;
         }
     }
+    sources.sort_by(|a, b| a.node.cmp(&b.node));
     (!sources.is_empty()).then_some(sources)
 }
 fn boottime_ms() -> u64 {

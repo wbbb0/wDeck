@@ -58,6 +58,10 @@ pub(super) struct Gate {
 }
 
 impl Gate {
+    pub(super) fn input_open(&self) -> bool {
+        self.main.is_none() && !self.pending()
+    }
+
     pub fn pending(&self) -> bool {
         self.target.is_some()
     }
@@ -199,6 +203,7 @@ pub(super) fn blocked(event: &WindowEvent) -> bool {
 
 impl Context {
     fn release_input(&mut self) {
+        self.insertion = Default::default();
         window::cancel_slider(&self.w);
         self.cancel_order();
         self.cancel_tune();
@@ -742,6 +747,14 @@ fn draw_window(
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn editor_delivery_closes_with_main_input() {
+        let mut gate = Gate::default();
+        assert!(gate.input_open());
+        gate.main = Some(7);
+        assert!(!gate.input_open());
+    }
 
     #[test]
     fn handoff_allows_revoking_a_share_but_not_starting_one() {

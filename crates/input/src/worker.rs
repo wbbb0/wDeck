@@ -934,7 +934,44 @@ pub(crate) fn drain(
     {
         result = backend.output_ready();
     }
+    let mut deferred_direction = None;
     outgoing.retain(|event| {
+        if let InputEvent::DirectionComplete {
+            token, keyboard, ..
+        } = event
+        {
+            if !engine.direction_current(token, *keyboard) || !backend.seat_active() {
+                return false;
+            }
+        }
+        if let InputEvent::DirectionProgress {
+            token,
+            visible: true,
+            ..
+        } = event
+        {
+            return engine.direction_current(token, false) && backend.seat_active();
+        }
+        if let InputEvent::DirectionProgress {
+            token,
+            visible: false,
+            ..
+        } = event
+        {
+            if deferred_direction == Some((token.generation, token.gesture)) {
+                engine.event(event.clone());
+                return false;
+            }
+        }
+        if let InputEvent::GamepadState { generation, .. } = event {
+            if deferred_direction.is_some_and(|(deferred, _)| deferred == *generation) {
+                // The physical fence completes first, but Session must receive
+                // the authorized keyboard terminal before the fence receipt
+                // can retire its available instruction table.
+                engine.event(event.clone());
+                return false;
+            }
+        }
         if let InputEvent::SidebarGesture { press, .. } = event {
             return engine.sidebar_current(press) && backend.seat_active();
         }
@@ -968,6 +1005,11 @@ pub(crate) fn drain(
                 action: SystemAction::ToggleKeyboard,
                 ..
             } => *generation,
+            InputEvent::DirectionComplete {
+                token,
+                keyboard: true,
+                ..
+            } => token.generation,
             _ => return true,
         };
         if generation != engine.generation {
@@ -982,6 +1024,9 @@ pub(crate) fn drain(
             }
         }
         if result.is_ok() && !backend.gamepad_quiet() {
+            if let InputEvent::DirectionComplete { token, .. } = event {
+                deferred_direction = Some((token.generation, token.gesture));
+            }
             engine.event(event.clone());
             return false;
         }
@@ -1014,6 +1059,8 @@ pub(crate) fn drain(
                         ..
                     }
                     | InputEvent::MappedSystem { .. }
+                    | InputEvent::DirectionComplete { .. }
+                    | InputEvent::DirectionProgress { visible: true, .. }
             )
         })
     {
@@ -1068,6 +1115,7 @@ fn safe_after_loss(event: &InputEvent) -> bool {
     matches!(
         event,
         InputEvent::Navigate { pressed: false, .. }
+            | InputEvent::DirectionProgress { visible: false, .. }
             | InputEvent::Routed { phase: InputPhase::Cancel, .. }
             | InputEvent::KeyboardPad { pressed: false, .. }
             | InputEvent::KeyboardPadReset { .. }
@@ -1135,6 +1183,8 @@ fn retire_output(
                 | InputEvent::BottomEditorKey { .. }
                 | InputEvent::System { .. }
                 | InputEvent::MappedSystem { .. }
+                | InputEvent::DirectionComplete { .. }
+                | InputEvent::DirectionProgress { visible: true, .. }
                 | InputEvent::GamepadState {
                     state: PadState::Forwarding | PadState::MappedFunctionLayer,
                     ..
@@ -1163,6 +1213,71 @@ fn retire_output(
 #[cfg(test)]
 mod fault_tests {
     use super::*;
+
+    #[test]
+    fn direction_keyboard_terminal_precedes_hide_and_retirement_after_delayed_cleanup() {
+        let now = Instant::now();
+        let (mut engine, mut backend) = active_xbox(Preset::mapped_xbox(), now);
+        engine.keys = SystemKeys::Odin3;
+        engine.configure(
+            InputCommand::SetDirections {
+                generation: engine.generation,
+                version: 1,
+                table: Some(Box::new(DirectionTable {
+                    entries: vec![DirectionEntry {
+                        sequence: vec![Button::Up, Button::Right],
+                        keyboard: true,
+                    }],
+                })),
+            },
+            now,
+        );
+        let key = |device, button, pressed| PhysicalEvent::Button {
+            device,
+            button,
+            pressed,
+        };
+        engine.physical(key(2, Button::BackRight, true), now);
+        engine.physical(key(1, Button::Up, true), now);
+        engine.physical(key(1, Button::Up, false), now);
+        engine.physical(key(1, Button::Right, true), now);
+        backend.gamepad_stopping = true;
+        sync_gamepad(&mut engine, &mut backend, now, false).unwrap();
+        let (tx, rx) = mpsc::channel();
+        drain(&mut engine, &mut backend, &tx).unwrap();
+        assert!(
+            rx.try_iter().next().is_none(),
+            "terminal and hide must await physical cleanup together"
+        );
+        backend.gamepad_stopping = false;
+        sync_gamepad(&mut engine, &mut backend, now, false).unwrap();
+        drain(&mut engine, &mut backend, &tx).unwrap();
+        let events: Vec<_> = rx.try_iter().collect();
+        let [InputEvent::DirectionComplete {
+            token,
+            keyboard: true,
+            ..
+        }, InputEvent::DirectionProgress { visible: false, .. }, InputEvent::GamepadState {
+            state: PadState::Neutral,
+            ..
+        }] = events.as_slice()
+        else {
+            panic!("{events:?}")
+        };
+        assert!(token.current());
+        let terminal = events[0].clone();
+        engine.configure(
+            InputCommand::CancelDirectionKeyboard {
+                token: token.clone(),
+            },
+            now,
+        );
+        engine.event(terminal);
+        drain(&mut engine, &mut backend, &tx).unwrap();
+        assert!(!rx
+            .try_iter()
+            .any(|e| matches!(e, InputEvent::DirectionComplete { .. })));
+    }
 
     fn active_xbox(mut preset: Preset, now: Instant) -> (Engine, FailingOutput) {
         // The generic handheld fixture advertises every button, including

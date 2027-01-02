@@ -312,6 +312,7 @@ impl Engine {
         let revision = routes.revision;
         self.routing.pad = next;
         self.routing.routes = Some(routes);
+        self.directions_route_changed();
         if let Some(modifier) = self.modifier() {
             let changed_modifiers: Vec<_> = self
                 .devices
@@ -455,6 +456,9 @@ impl Engine {
     }
 
     pub(super) fn change_observation(&mut self, observation: Option<Observation>) {
+        if observation.is_some() {
+            self.invalidate_directions(false);
+        }
         if let Some(previous) = self.observe.take() {
             self.stop_controller(previous.device);
         }

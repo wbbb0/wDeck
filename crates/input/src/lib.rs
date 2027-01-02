@@ -1,6 +1,7 @@
 //! The wDeck seat input thread. Session state enters by command, and UI actions are events.
 
 mod bottom;
+mod directions;
 mod engine;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -14,6 +15,7 @@ mod tests;
 mod wake;
 mod worker;
 
+pub use directions::*;
 #[cfg(target_os = "linux")]
 pub use linux::Gamepad;
 pub use preset::*;
@@ -216,6 +218,14 @@ pub enum DeviceSample {
 
 #[derive(Clone, Debug)]
 pub enum InputCommand {
+    SetDirections {
+        generation: u64,
+        version: u64,
+        table: Option<Box<DirectionTable>>,
+    },
+    CancelDirectionKeyboard {
+        token: DirectionToken,
+    },
     /// Atomic snapshot for a confirmed target, or staged between BeginFocus and ConfirmFocus.
     SetRoutes {
         generation: u64,
@@ -448,6 +458,18 @@ pub struct ActivityCoverage {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
+    DirectionProgress {
+        token: DirectionToken,
+        entered: u8,
+        candidates: u8,
+        visible: bool,
+        error: bool,
+    },
+    DirectionComplete {
+        token: DirectionToken,
+        entry: u8,
+        keyboard: bool,
+    },
     RoutesReady {
         generation: u64,
         revision: u64,
@@ -573,6 +595,8 @@ pub enum InputEvent {
 /// Synthetic events are available through `spawn_simulated`, without Linux devices.
 #[derive(Clone, Debug)]
 pub enum PhysicalEvent {
+    #[doc(hidden)]
+    ReportGroup(Option<DirectionReport>),
     /// Only for sources whose event clock is verified. Untimed controls cannot
     /// prove which banner was visible when the user pressed the button.
     Timed {

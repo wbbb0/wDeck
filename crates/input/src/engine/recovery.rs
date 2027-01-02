@@ -13,6 +13,7 @@ impl Engine {
             return false;
         };
         if id != xbox
+            || self.directions_in_flight()
             || !self.mapped_input(id)
             || !self.private_route.forwarding()
             || !self.wants_private_gamepad()

@@ -72,7 +72,28 @@ impl ReportOrder {
         let count = self
             .pending
             .partition_point(|(stamp, _, _)| self.boundary.is_none_or(|until| *stamp < until));
-        out.extend(self.pending.drain(..count).map(|(_, _, event)| Ok(event)));
+        let mut consumed = 0;
+        while consumed < count {
+            let stamp = self.pending[consumed].0;
+            let end =
+                consumed + self.pending[consumed..count].partition_point(|(at, _, _)| *at == stamp);
+            let mut report = crate::DirectionReport::default();
+            for (_, _, event) in &self.pending[consumed..end] {
+                report.observe(event);
+            }
+            out.push(Ok(PhysicalEvent::ReportGroup(Some(report))));
+            // Move each event once; draining the whole prefix below retains
+            // the warmed allocation, including at 250 Hz.
+            for (_, _, event) in &mut self.pending[consumed..end] {
+                out.push(Ok(std::mem::replace(
+                    event,
+                    PhysicalEvent::ReportGroup(None),
+                )));
+            }
+            out.push(Ok(PhysicalEvent::ReportGroup(None)));
+            consumed = end;
+        }
+        self.pending.drain(..count);
         // An unrelated stream of axes must not postpone a held chassis key.
         // But never settle across an earlier release held for the other node.
         if let Some((_, before)) = &mut self.keyboard {
@@ -110,6 +131,132 @@ mod tests {
     }
 
     #[test]
+    fn equal_timestamp_reports_preserve_ordered_steps_but_one_report_diagonal_is_ignored() {
+        let now = Instant::now();
+        for separate in [true, false] {
+            let mut engine = crate::tests::gestures::handheld(
+                now,
+                crate::Target::Ui { window: 0 },
+                crate::Preset::desktop(),
+            );
+            engine.keys = crate::SystemKeys::Odin3;
+            engine.configure(
+                crate::InputCommand::SetDirections {
+                    generation: engine.generation,
+                    version: 1,
+                    table: Some(Box::new(crate::DirectionTable {
+                        entries: vec![crate::DirectionEntry {
+                            sequence: vec![Button::Up, Button::Right],
+                            keyboard: false,
+                        }],
+                    })),
+                },
+                now,
+            );
+            engine.physical(
+                PhysicalEvent::Button {
+                    device: 2,
+                    button: Button::BackRight,
+                    pressed: true,
+                },
+                now,
+            );
+            engine.effects.clear();
+            let mut order = ReportOrder::default();
+            let mut frame = |samples: &[(Button, bool)]| {
+                order
+                    .pending
+                    .push((t(10), true, PhysicalEvent::MappedFrameStart { device: 1 }));
+                for &(button, pressed) in samples {
+                    order.pending.push((
+                        t(10),
+                        true,
+                        PhysicalEvent::Button {
+                            device: 1,
+                            button,
+                            pressed,
+                        },
+                    ));
+                }
+                order
+                    .pending
+                    .push((t(10), true, PhysicalEvent::MappedFrameEnd { device: 1 }));
+            };
+            if separate {
+                frame(&[(Button::Up, true)]);
+                frame(&[(Button::Up, false)]);
+                frame(&[(Button::Right, true)]);
+            } else {
+                frame(&[(Button::Up, true), (Button::Right, true)]);
+            }
+            let mut out = vec![];
+            assert!(order.publish(&mut out));
+            let mut current = None;
+            let mut samples = vec![];
+            for event in out.into_iter().map(Result::unwrap) {
+                match event {
+                    PhysicalEvent::MappedFrameStart { device } => current = Some(device),
+                    PhysicalEvent::MappedFrameEnd { device } => {
+                        assert_eq!(current.take(), Some(device));
+                        engine.mapped_frame(device, &mut samples, now);
+                    }
+                    event if current.is_some() => samples.push(event),
+                    event => engine.physical(event, now),
+                }
+            }
+            let count = engine
+                .effects
+                .iter()
+                .filter(|effect| {
+                    matches!(
+                        effect,
+                        crate::engine::Effect::Event(crate::InputEvent::DirectionComplete { .. })
+                    )
+                })
+                .count();
+            assert_eq!(count, usize::from(separate), "separate={separate}");
+        }
+    }
+
+    #[test]
+    fn timestamp_groups_keep_release_and_diagonal_facts_across_both_nodes() {
+        let mut order = ReportOrder::default();
+        let sample = |device, button, pressed| PhysicalEvent::Button {
+            device,
+            button,
+            pressed,
+        };
+        order.pending = vec![
+            (t(10), true, sample(1, Button::Down, true)),
+            (t(10), false, sample(2, Button::BackRight, false)),
+            (t(11), true, sample(1, Button::Up, true)),
+            (t(11), true, sample(1, Button::Right, true)),
+            (t(11), false, sample(2, Button::BackLeft, true)),
+        ];
+        let mut out = vec![];
+        assert!(order.publish(&mut out));
+        let groups: Vec<_> = out
+            .iter()
+            .filter_map(|event| match event {
+                Ok(PhysicalEvent::ReportGroup(Some(report))) => Some(*report),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(groups.len(), 2);
+        assert!(groups[0].command_release);
+        assert_eq!(groups[0].directions, 1 << 2);
+        assert_eq!(groups[1].directions, 3);
+        assert!(matches!(
+            out[1],
+            Ok(PhysicalEvent::Button {
+                device: 2,
+                button: Button::BackRight,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn earlier_or_tied_keyboard_report_in_next_read_precedes_xbox_in_either_order() {
         for reverse in [true, false] {
             for keyboard in [18, 19, 20] {
@@ -125,6 +272,7 @@ mod tests {
                 order.observe(t(41), None, true, None, Some(2));
                 order.observe(t(42), None, true, None, None);
                 assert!(order.publish(&mut out));
+                out.retain(|event| !matches!(event, Ok(PhysicalEvent::ReportGroup(_))));
                 assert_eq!(out.len(), 2);
                 assert!(
                     matches!(out[0],Ok(PhysicalEvent::Button { device, .. }) if device == if keyboard <= 19 { 2 } else { 1 })

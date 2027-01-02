@@ -174,25 +174,270 @@ fn check_reports(xb: &mut VirtualDevice, monitor: &mut RawDevice) {
     );
 }
 
+fn check_directions(
+    w: &InputWorker,
+    xb: &mut VirtualDevice,
+    kb: &mut VirtualDevice,
+    pad: &Gamepad,
+    x: &impl Connection,
+) {
+    let mut monitor = RawDevice::open(pad.node()).unwrap();
+    w.send(Cmd::SetDirections {
+        generation: 1,
+        version: 1,
+        table: Some(Box::new(DirectionTable {
+            entries: vec![
+                DirectionEntry {
+                    sequence: vec![Button::Up, Button::Right, Button::Down],
+                    keyboard: false,
+                },
+                DirectionEntry {
+                    sequence: vec![Button::Up, Button::Left, Button::Up],
+                    keyboard: true,
+                },
+            ],
+        })),
+    })
+    .unwrap();
+    kb.emit(&[E::new(1, 186, 1)]).unwrap();
+    expect(w, |e| {
+        matches!(
+            e,
+            InputEvent::DirectionProgress {
+                visible: true,
+                entered: 0,
+                ..
+            }
+        )
+    });
+    // One diagonal report must not become two sequence steps. Ordinary held
+    // controls and raw analog precision remain continuous throughout the chord.
+    xb.emit(&[
+        E::new(1, 304, 1),
+        E::new(3, 0, 12300),
+        E::new(3, 5, 171),
+        E::new(3, 16, 1),
+        E::new(3, 17, -1),
+    ])
+    .unwrap();
+    expect_reports(&mut monitor, &[&[(1, 304, 1), (3, 0, 12300), (3, 5, 171)]]);
+    xb.emit(&[E::new(3, 16, 0), E::new(3, 17, 0)]).unwrap();
+    for events in [
+        vec![E::new(3, 17, -1)],
+        vec![E::new(3, 17, 0)],
+        vec![E::new(3, 16, 1)],
+        vec![E::new(3, 16, 0)],
+        vec![E::new(3, 17, 1)],
+    ] {
+        xb.emit(&events).unwrap();
+    }
+    let terminal = expect(w, |e| {
+        matches!(
+            e,
+            InputEvent::DirectionComplete {
+                entry: 0,
+                keyboard: false,
+                ..
+            }
+        )
+    });
+    let InputEvent::DirectionComplete { token, .. } = terminal else {
+        unreachable!()
+    };
+    assert!(token.current());
+    expect(w, |e| {
+        matches!(e, InputEvent::DirectionProgress { visible: false, .. })
+    });
+    // Release the entry with the final HAT still down. Neither its level nor
+    // a later SYN_DROPPED recovery may turn the consumed direction into input.
+    kb.emit(&[E::new(1, 186, 0)]).unwrap();
+    xb.emit(&[E::new(3, 0, 12301)]).unwrap();
+    expect_change(&mut monitor, 3, 0, 12301);
+    assert!(monitor.get_key_state().unwrap().contains(KeyCode(304)));
+    assert_eq!(monitor.get_abs_state().unwrap()[5].value, 171);
+    xb.emit(&[E::new(3, 17, 0), E::new(3, 0, 12302)]).unwrap();
+    expect_change(&mut monitor, 3, 0, 12302);
+    xb.emit(&[E::new(3, 17, 1)]).unwrap();
+    expect_change(&mut monitor, 3, 17, 1);
+    xb.emit(&[E::new(3, 17, 0)]).unwrap();
+    expect_change(&mut monitor, 3, 17, 0);
+    // The keyboard terminal must neutralize earlier game controls before the
+    // Shell exists. It carries one private request and no generic action.
+    kb.emit(&[E::new(1, 186, 1)]).unwrap();
+    expect(w, |e| {
+        matches!(
+            e,
+            InputEvent::DirectionProgress {
+                visible: true,
+                entered: 0,
+                ..
+            }
+        )
+    });
+    for events in [
+        vec![E::new(3, 17, -1)],
+        vec![E::new(3, 17, 0)],
+        vec![E::new(3, 16, -1)],
+        vec![E::new(3, 16, 0)],
+        vec![E::new(3, 17, -1)],
+    ] {
+        xb.emit(&events).unwrap();
+    }
+    let InputEvent::DirectionComplete {
+        token,
+        keyboard: true,
+        ..
+    } = expect(w, |e| {
+        assert!(
+            !matches!(e, InputEvent::GamepadState { state, .. } if !state.forwarding()),
+            "retirement receipt preceded keyboard terminal: {e:?}"
+        );
+        matches!(e, InputEvent::DirectionComplete { keyboard: true, .. })
+    })
+    else {
+        unreachable!()
+    };
+    assert!(token.current());
+    assert_eq!(token.request, Some(1));
+    expect_reports(&mut monitor, &[&[(1, 304, 0), (3, 0, 0), (3, 5, 0)]]);
+    w.send(Cmd::CancelDirectionKeyboard { token }).unwrap();
+    kb.emit(&[E::new(1, 186, 0)]).unwrap();
+    xb.emit(&[
+        E::new(1, 304, 0),
+        E::new(3, 17, 0),
+        E::new(3, 0, 0),
+        E::new(3, 5, 0),
+    ])
+    .unwrap();
+    expect(w, |e| {
+        matches!(
+            e,
+            InputEvent::GamepadState {
+                state: PadState::Forwarding,
+                ..
+            }
+        )
+    });
+    assert!(!w.events.try_iter().any(|e| matches!(
+        e,
+        InputEvent::System { .. }
+            | InputEvent::MappedSystem { .. }
+            | InputEvent::DirectionComplete { .. }
+    )));
+    xb.emit(&[E::new(3, 17, -1)]).unwrap();
+    expect_change(&mut monitor, 3, 17, -1);
+    xb.emit(&[E::new(3, 17, 0)]).unwrap();
+    expect_change(&mut monitor, 3, 17, 0);
+    expect_quiet(&monitor);
+    // Lost Xbox history cannot renew a prefix or a consumed final direction.
+    for completed in [false, true] {
+        kb.emit(&[E::new(1, 186, 1)]).unwrap();
+        expect(w, |e| {
+            matches!(
+                e,
+                InputEvent::DirectionProgress {
+                    visible: true,
+                    entered: 0,
+                    ..
+                }
+            )
+        });
+        xb.emit(&[E::new(3, 17, -1)]).unwrap();
+        if completed {
+            xb.emit(&[E::new(3, 17, 0)]).unwrap();
+            xb.emit(&[E::new(3, 16, 1)]).unwrap();
+            xb.emit(&[E::new(3, 16, 0)]).unwrap();
+            xb.emit(&[E::new(3, 17, 1)]).unwrap();
+            expect(w, |e| {
+                matches!(
+                    e,
+                    InputEvent::DirectionComplete {
+                        keyboard: false,
+                        ..
+                    }
+                )
+            });
+            kb.emit(&[E::new(1, 186, 0)]).unwrap();
+        } else {
+            expect(w, |e| {
+                matches!(
+                    e,
+                    InputEvent::DirectionProgress {
+                        visible: true,
+                        entered: 1,
+                        ..
+                    }
+                )
+            });
+        }
+        x.grab_server().unwrap().check().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        for value in 1..=1024 {
+            xb.emit(&[E::new(3, 0, value)]).unwrap();
+        }
+        xb.emit(&[E::new(3, 0, 13000)]).unwrap();
+        x.ungrab_server().unwrap().check().unwrap();
+        expect(w, |e| {
+            assert!(
+                !matches!(
+                    e,
+                    InputEvent::DirectionComplete { .. }
+                        | InputEvent::System { .. }
+                        | InputEvent::MappedSystem { .. }
+                ),
+                "lost report manufactured an action: {e:?}"
+            );
+            matches!(
+                e,
+                InputEvent::GamepadState {
+                    state: PadState::WaitingRelease,
+                    ..
+                }
+            )
+        });
+        assert_eq!(monitor.get_abs_state().unwrap()[6].value, 0);
+        assert_eq!(monitor.get_abs_state().unwrap()[7].value, 0);
+        kb.emit(&[E::new(1, 186, 0)]).unwrap();
+        xb.emit(&[E::new(3, 0, 0), E::new(3, 16, 0), E::new(3, 17, 0)])
+            .unwrap();
+        expect(w, |e| {
+            matches!(
+                e,
+                InputEvent::GamepadState {
+                    state: PadState::Forwarding,
+                    ..
+                }
+            )
+        });
+        expect_quiet(&monitor);
+    }
+}
+
 #[test]
 #[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
 fn kernel_xbox_handoffs() {
-    xbox_handoffs(false, false);
+    xbox_handoffs(false, false, false);
 }
 
 #[test]
 #[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
 fn kernel_xbox_mapped_handoffs() {
-    xbox_handoffs(true, false);
+    xbox_handoffs(true, false, false);
 }
 
 #[test]
 #[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
 fn kernel_xbox_seat_reissue() {
-    xbox_handoffs(true, true);
+    xbox_handoffs(true, true, false);
 }
 
-fn xbox_handoffs(custom: bool, seat: bool) {
+#[test]
+#[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
+fn kernel_xbox_direction_instructions() {
+    xbox_handoffs(false, false, true);
+}
+
+fn xbox_handoffs(custom: bool, seat: bool, directions: bool) {
     if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
         return;
     }
@@ -322,7 +567,11 @@ fn xbox_handoffs(custom: bool, seat: bool) {
         raw
     });
     let w = spawn(InputOptions {
-        system_keys: Default::default(),
+        system_keys: if directions {
+            SystemKeys::Odin3
+        } else {
+            SystemKeys::Generic
+        },
         display: Some(std::env::var("DISPLAY").unwrap()),
         devices: s[..2].to_vec(),
     })
@@ -498,6 +747,12 @@ fn xbox_handoffs(custom: bool, seat: bool) {
         assert_eq!(read[i].get_abs_state().unwrap()[0].value, 0);
         if g == 1 {
             check_reports(&mut xb, &mut RawDevice::open(p[i].node()).unwrap());
+        }
+        if directions {
+            check_directions(&w, &mut xb, &mut kb, &p[i], &x);
+            send(Cmd::Shutdown);
+            w.thread.join().unwrap();
+            return;
         }
         if !custom && g == 1 {
             let mut monitor = RawDevice::open(p[i].node()).unwrap();

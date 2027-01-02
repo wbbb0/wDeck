@@ -181,6 +181,7 @@ struct Item {
     sequence: u64,
     action: Action,
     queued: Instant,
+    symbols: u128,
     reply: mpsc::Sender<Outcome>,
 }
 #[derive(Clone)]
@@ -281,6 +282,17 @@ impl Sender {
         if !action.valid() {
             return Err(Outcome::Rejected);
         }
+        // The producer scans the entire string before it takes the seat lock.
+        // The input thread maps only distinct printable ASCII symbols, once.
+        let symbols = match &action {
+            Action::Text(text) => text
+                .bytes()
+                .try_fold(0u128, |bits, b| {
+                    (32..=126).contains(&b).then(|| bits | (1u128 << b))
+                })
+                .unwrap_or(0),
+            _ => 0,
+        };
         let mut s = self.shared.state.lock().unwrap();
         if !self.current(&s) || epoch == 0 || epoch != s.status.epoch || sequence <= s.last {
             return Err(Outcome::Rejected);
@@ -311,6 +323,7 @@ impl Sender {
             epoch,
             action,
             queued: Instant::now(),
+            symbols,
             reply,
         });
         drop(s);
@@ -541,13 +554,27 @@ impl Work {
     pub(crate) fn action(&self) -> &Action {
         &self.item.action
     }
+    pub(crate) fn alphabet(&self) -> String {
+        let mut mask = self.item.symbols;
+        let mut out = String::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            out.push(char::from(mask.trailing_zeros() as u8));
+            mask &= mask - 1;
+        }
+        out
+    }
+    pub(crate) fn character(&self, text: &str) -> Step {
+        let symbol = text.as_bytes()[self.sent];
+        let index = (self.item.symbols & ((1u128 << symbol) - 1)).count_ones();
+        self.plan.as_ref().unwrap()[index as usize]
+    }
     pub(crate) fn expired(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.item.queued) > Duration::from_secs(5)
     }
     pub(crate) fn advance(&mut self) -> bool {
         self.sent += 1;
-        if let Some(plan) = &self.plan {
-            return self.sent == plan.len();
+        if let Action::Text(text) = &self.item.action {
+            return self.sent == text.len();
         }
         if let Action::Scroll(x, y) = &mut self.item.action {
             if *x != 0 {

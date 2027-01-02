@@ -717,7 +717,6 @@ impl Core {
         // delayed window teardown must not cancel any later request.
         self.close_file_provider()?;
         self.retire_files_preview();
-        self.management.forget_source("files");
         self.monitor.motion.forget_anchor("files");
         self.focus.forget("files");
         self.network.forget_ui(Role::Files);

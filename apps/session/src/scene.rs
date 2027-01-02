@@ -2304,9 +2304,6 @@ impl Core {
             self.forget_page_client(role)?;
             self.exchange_focus_to(None)?;
         } else if role == Role::Files {
-            // The next provider reuses the fixed task name, not the old
-            // process's pending return or its callers.
-            self.management.forget_source("files");
             self.close_file_provider()?;
         }
         let failed_frame = self

@@ -818,6 +818,9 @@ impl Core {
     }
 
     pub(super) fn close_file_provider(&mut self) -> Result<()> {
+        // A new Files client reuses the same task name.
+        self.management.forget_source(Role::Files.task());
+        self.imports.forget_source(Role::Files.task());
         self.file_requests.ordinary = None;
         self.file_requests.current = None;
         self.file_requests.visit = None;

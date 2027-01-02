@@ -108,6 +108,14 @@ impl Views {
         }
     }
 
+    pub(super) fn forget_source(&mut self, task: &str) {
+        for view in self.tasks.values_mut() {
+            if view.origin.as_deref() == Some(task) {
+                view.origin = None;
+            }
+        }
+    }
+
     pub(super) fn origin(&self, key: &str) -> Option<&str> {
         self.tasks.get(key)?.origin.as_deref()
     }
@@ -404,6 +412,22 @@ mod tests {
         assert!(!views.tasks.contains_key(&a));
         assert!(views.tasks.contains_key(&b) && w.has_card(&b));
         assert!(views.sync(&w).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reopened_files_cannot_inherit_older_draft_returns() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let mut w = Workflow::open(&db, "/library".into(), "/art".into())?;
+        let key = add(&mut w, &db)?;
+        let other = add(&mut w, &db)?;
+        let mut views = Views::new(&w);
+        views.tasks.get_mut(&key).unwrap().origin = Some(Role::Files.task().into());
+        views.tasks.get_mut(&other).unwrap().origin = Some(Role::Home.task().into());
+        views.forget_source(Role::Files.task());
+        assert_eq!(views.origin(&key), None);
+        assert_eq!(views.origin(&other), Some(Role::Home.task()));
+        assert!(w.has_card(&key));
         Ok(())
     }
 

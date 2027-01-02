@@ -208,3 +208,26 @@ fn missing_layers_reserve_and_identity_are_independent_of_version_text() {
     assert_eq!(usable_bytes(100 * GIB, 4 * GIB, true), Some(2 * GIB));
     assert_eq!(usable_bytes(8 * GIB, 1, false), Some(0));
 }
+
+#[test]
+fn mixed_or_untrusted_pending_deployments_never_authorize_a_restart() {
+    let (mut os, mut rpm) = views();
+    os["reboot_ready"] = json!(true);
+    os["rollback_queued"] = json!(true);
+    let rollback = parse(&os, &rpm).unwrap();
+    assert_eq!(
+        rollback.reboot_target(),
+        rollback.previous_checksum.as_deref()
+    );
+    os["staged"] = os["rollback"].clone();
+    assert!(parse(&os, &rpm).is_err());
+    os["rollback_queued"] = json!(false);
+    assert_eq!(
+        parse(&os, &rpm).unwrap().reboot_target(),
+        Some(image('2').as_str())
+    );
+    rpm["deployments"][1]["container-image-reference"] =
+        json!("ostree-unverified-registry:ghcr.io/armada-os/armada:beta");
+    let unknown = parse(&os, &rpm).unwrap();
+    assert!(unknown.pending.is_some() && unknown.reboot_target().is_none());
+}

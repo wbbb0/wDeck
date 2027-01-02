@@ -38,9 +38,9 @@ impl RebootCheck {
 }
 
 fn read() -> Option<os::Local> {
-    crate::update_guard::check().ok()?;
+    crate::update_guard::armada_check().ok()?;
     let local = os::deployment().ok()?;
-    crate::update_guard::check().ok()?;
+    crate::update_guard::armada_check().ok()?;
     Some(local)
 }
 

@@ -311,9 +311,180 @@ fn frontend_actor_bridge_projections() -> Result<()> {
     let mut fixtures = serde_json::json!({"hub":hub,"install":install,"blocked":blocked,"resume":resume,"warning":warning,
         "recovery":recovery,"discard":discard,"components":components,"repair":repair});
     steam_projections(&mut core, &mut fixtures)?;
+    armada_projections(&mut core, &mut fixtures)?;
     if let Some(path) = std::env::var_os("WD_CENTER_FIXTURE") {
         fs::write(path, serde_json::to_vec(&fixtures)?)?;
     }
+    Ok(())
+}
+
+fn armada_projections(core: &mut Core, fixtures: &mut serde_json::Value) -> Result<()> {
+    use wdeck_device::armada::{Candidate, Health as H, Registration as R, Service};
+
+    // A failed deployment read must not erase independent service evidence.
+    let db = rusqlite::Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE preferences(name TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+    let mut local = pending_armada();
+    local.pending = None;
+    local.pending_digest = None;
+    local.pending_checksum = None;
+    local.previous = Some("旧版本".into());
+    local.previous_checksum = Some("ostree-old".into());
+    local.channels.push("beta".into());
+    let candidate = Candidate {
+        version: "版本 B".into(),
+        booted: local.digest.clone(),
+        digest: "boot-B".into(),
+        channel: local.channel.clone(),
+        repository: local.repository.clone(),
+        available: true,
+        enough_space: Some(true),
+        download_bytes: Some(1 << 30),
+        free_bytes: None,
+    };
+    db::set(
+        &db,
+        "update_center",
+        &serde_json::json!({"system":{"key":"route","result":candidate,"at":120000}}),
+    )?;
+    core.updater = updater::Center::new(&db, true);
+    core.updater.writable = true;
+    core.updater.system.key = "route".into();
+    core.managed = true;
+    for (registration, health, label, note) in [
+        (R::Enabled, H::Ready, "可用", "已登记"),
+        (R::Unknown, H::Ready, "可用", "暂时无法核实登记"),
+        (R::Unknown, H::Unknown, "暂时无法确认", ""),
+        (R::Missing, H::Incomplete, "组件不完整", "缺少已登记的文件"),
+        (
+            R::Conflict,
+            H::Incomplete,
+            "组件不完整",
+            "已登记的文件被修改",
+        ),
+        (R::Recovering, H::Unknown, "暂时无法确认", "正在恢复登记"),
+        (R::Enabled, H::Unsupported, "系统依赖不满足", "已登记"),
+        (R::Absent, H::Absent, "未安装", "未登记"),
+    ] {
+        core.updater.armada_service = Service {
+            registration,
+            health,
+            desktop_available: false,
+        };
+        for screen in [Screen::Components, Screen::Armada] {
+            let p = core.update_page(&screen);
+            let field = p.field("component.armada").unwrap();
+            assert_eq!(field.control, Control::Read);
+            assert_eq!((field.value.as_str(), field.detail.as_str()), (label, note));
+            assert!(p.field("install").is_none());
+        }
+    }
+    core.pages
+        .stacks
+        .insert(UPDATES, vec![View::Updates(Screen::Armada)]);
+    let project = |core: &mut Core, mut local: wdeck_device::armada::Local| -> Result<Page> {
+        local.helper = core.updater.armada_service;
+        core.updater.system.local = Some(local);
+        core.render_page(UPDATES)?;
+        Ok(page(core).clone())
+    };
+    let absent = project(core, local.clone())?;
+    assert!(absent.field("install").is_none());
+    assert!(!absent.field("online").unwrap().disabled);
+    assert_eq!(absent.field("current").unwrap().value, local.current);
+    assert!(!absent
+        .field("armada.available")
+        .unwrap()
+        .detail
+        .contains("桌面"));
+    let advanced = core.update_page(&Screen::ArmadaAdvanced);
+    assert_eq!(advanced.field("channel").unwrap().control, Control::Read);
+    assert!(advanced.field("rollback").is_none());
+    fixtures["armRead"] = serde_json::to_value(advanced)?;
+
+    core.updater.armada_service.desktop_available = true;
+    let desktop = project(core, local.clone())?;
+    let fallback = desktop.field("armada.available").unwrap();
+    assert_eq!(fallback.control, Control::Read);
+    assert!(fallback.detail.contains("进入桌面"));
+    assert!(!desktop.accepts(desktop.revision, "desktop", ""));
+    fixtures["armDesktop"] = serde_json::to_value(desktop)?;
+    core.updater.writable = false;
+    assert!(!project(core, local.clone())?
+        .field("armada.available")
+        .unwrap()
+        .detail
+        .contains("桌面"));
+    core.updater.writable = true;
+    core.run.steam_starting = true;
+    assert!(!project(core, local.clone())?
+        .field("armada.available")
+        .unwrap()
+        .detail
+        .contains("桌面"));
+    core.run.steam_starting = false;
+    core.updater.system.error = "无法连接".into();
+    assert!(project(core, local.clone())?
+        .field("armada.available")
+        .is_none());
+    core.updater.system.error.clear();
+
+    core.updater.armada_service = Service {
+        registration: R::Unknown,
+        ..local.helper
+    };
+    let ready = project(core, local.clone())?;
+    assert!(ready.accepts(ready.revision, "install", ""));
+    fixtures["armReady"] = serde_json::to_value(ready)?;
+    core.updater.job_error = "更新已停止".into();
+    let failed = project(core, local.clone())?;
+    assert_eq!(failed.note, "操作未完成");
+    assert_eq!(failed.error, "更新已停止");
+    assert!(failed.accepts(failed.revision, "install", ""));
+    core.updater.job_error.clear();
+    let advanced = core.update_page(&Screen::ArmadaAdvanced);
+    assert!(matches!(
+        advanced.field("channel").unwrap().control,
+        Control::Choice { .. }
+    ));
+    assert!(!advanced.field("rollback").unwrap().disabled);
+    fixtures["armAdvanced"] = serde_json::to_value(advanced)?;
+    press(core, "install")?;
+    let revision = page(core).revision;
+    assert!(page(core).accepts(revision, "yes", ""));
+    fixtures["armConfirm"] = serde_json::to_value(page(core))?;
+    core.updater.system.key.clear();
+    core.field(UPDATES, revision, "yes", String::new())?;
+    assert!(page(core).field("yes").is_none());
+    assert!(!core.updater.armada_locked());
+    fixtures["armChanged"] = serde_json::to_value(page(core))?;
+    press(core, "cancel")?;
+    assert_eq!(page(core).id, "updates.armada");
+
+    let mut rollback = pending_armada();
+    rollback.rollback = true;
+    rollback.previous_checksum = rollback.pending_checksum.clone();
+    let reboot = project(core, rollback)?;
+    assert_eq!(
+        reboot.field("armada.reboot").unwrap().detail,
+        "重启后回退到 版本 B"
+    );
+    db::set(&db, "armada_operation", &"unreadable")?;
+    core.updater = updater::Center::new(&db, true);
+    assert!(core.updater.armada_locked());
+    core.updater.armada_service = local.helper;
+    core.updater.system.key = "route".into();
+    let locked = project(core, local)?;
+    assert_eq!(locked.note, "待核实");
+    assert!(!locked.error.is_empty() && locked.field("install").is_none());
+    assert!(!locked.field("updates.refresh").unwrap().disabled);
+    fixtures["armUnknown"] = serde_json::to_value(locked)?;
+    assert!(
+        project(core, pending_armada())?
+            .field("armada.reboot")
+            .unwrap()
+            .disabled
+    );
     Ok(())
 }
 
@@ -901,6 +1072,7 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     core.power_tick()?;
     let reboot = View::Updates(Screen::Reboot(updater::Reboot::Armada(Box::new(pending))));
     let stale = page(&core).revision;
+    assert!(page(&core).note.contains("重启后使用 版本 B"));
     assert!(core.pages.tool_top(UPDATES, &reopened, &reboot));
     assert!(core.pages.authorize(UPDATES, stale, "yes", "").is_some());
     core.visit_task(updater::CLIENT)?;
@@ -938,6 +1110,7 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     core.managed = true;
     core.monitor.sequence = 1;
     press(&mut core, "yes")?;
+    assert!(page(&core).field("yes").is_none());
     core.power_tick()?;
     let run::Start::SwitchProbe {
         permit: Some(permit),

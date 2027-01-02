@@ -538,7 +538,7 @@ impl Center {
         }
     }
     pub fn armada_locked(&self) -> bool {
-        self.unresolved || self.expected.is_some()
+        self.unresolved || self.expected.is_some() || !matches!(self.handoff, jobs::Handoff::None)
     }
     pub fn armada_supported(&self) -> bool {
         self.armada
@@ -951,7 +951,7 @@ impl Center {
             Reply::Accepted(
                 work_epoch,
                 (|| {
-                    update_guard::check().map_err(|e| run::reason(e).to_owned())?;
+                    update_guard::armada_check().map_err(|e| run::reason(e).to_owned())?;
                     let online = matches!(proposal.action, os::Action::Install(_));
                     let r = if online {
                         route(Scope::Armada)?
@@ -1211,6 +1211,9 @@ impl Core {
                     let checking = u.expected.is_some();
                     save |= u.review_deployment(&mut notice);
                     if checking && u.expected.is_none() {
+                        // The authoritative result may have come from the ID
+                        // archive while status.json already belongs to someone else.
+                        u.next_job = Some(Instant::now());
                         if !u.record(&self.db, None) {
                             notice = Some((true, u.job_error.clone()));
                         }
@@ -1381,6 +1384,7 @@ impl Core {
                         | Screen::ArmadaAdvanced
                         | Screen::FrontendAdvanced
                         | Screen::BananaAdvanced
+                        | Screen::Confirm(_)
                         | Screen::Reboot(_)
                 ))
             )

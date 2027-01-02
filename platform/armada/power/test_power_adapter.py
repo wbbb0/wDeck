@@ -113,7 +113,7 @@ class PowerTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             adapter.validate(group)
 
-    def test_component_transaction_signed_group_activation_failure_and_restore(self):
+    def component_service(self, legacy=None):
         import components
         import material
         with patch.object(sys, "path", [str(HERE.parents[2] / "tests/updates"), *sys.path]):
@@ -136,33 +136,50 @@ class PowerTest(unittest.TestCase):
         self.enterContext(patch.object(components, "private_directory",
                                        side_effect=lambda path: self.assertEqual(path, self.root)))
         store = material.Material(api, trust, self.root, {"power": adapter})
+        if legacy is not None:
+            trust["legacy"]["power"] = store.image("power", legacy)["digest"]
+            store = material.Material(api, trust, self.root, {"power": adapter})
+            for name, content in legacy.items():
+                path, mode = targets[name]
+                path.write_bytes(content)
+                path.chmod(mode)
         board = "ayaneo,pocketds"
         api["save"](self.root / "state.json", components.initial(store, board))
         service = components.Components(store, lambda: board, authority)
-        for name, content in files().items():
-            (fixture.root / name).write_bytes(content)
-        for name in ("SHA256SUMS", fixtures.INSTALL["LAYOUT"]):
-            (fixture.root / name).unlink()
-        fixtures.INSTALL["write_layout"](fixture.root, target)
-        fixtures.seal(fixture.root)
-        fixture.pack()
-        index = fixtures.SIGN["make_index"](fixture.archive, channel="stable", serial=50,
-                                            valid_days=1, now=int(time.time()))
         doc, signature = self.root / "manifest", self.root / "sig"
-        doc.write_bytes(api["encode"](index))
-        subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", doc,
-                        "-out", signature], check=True)
+        def issue(group, serial):
+            for name, content in group.items():
+                (fixture.root / name).write_bytes(content)
+            for name in ("SHA256SUMS", fixtures.INSTALL["LAYOUT"]):
+                (fixture.root / name).unlink()
+            fixtures.INSTALL["write_layout"](fixture.root, target)
+            fixtures.seal(fixture.root)
+            fixture.pack()
+            index = fixtures.SIGN["make_index"](fixture.archive, channel="stable", serial=serial,
+                                                valid_days=1, now=int(time.time()))
+            doc.write_bytes(api["encode"](index))
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", doc,
+                            "-out", signature], check=True)
 
-        def apply(action):
-            paths = (doc, signature, fixture.archive) if action == "install" else ()
+        def reserve(action):
+            paths = (doc, signature, fixture.archive) if action in ("install", "update") else ()
             with ExitStack() as stack:
                 fds = [stack.enter_context(path.open("rb")).fileno() for path in paths]
-                token = service.reserve(owner, action, ["power"], fds)
-            return service.apply(owner, *token)
+                return service.reserve(owner, action, ["power"], fds)
+
+        def apply(action):
+            return service.apply(owner, *reserve(action))
+
+        issue(files(), 50)
+        return service, owner, issue, reserve, apply
+
+    def test_component_transaction_signed_group_activation_failure_and_restore(self):
+        import components
+        service, _, _, _, apply = self.component_service()
 
         self.desktop = "gamescope"
         self.assertEqual(apply("install"), components.DESKTOP)
-        authority.challenge.assert_not_called()
+        service.authority.challenge.assert_not_called()
         self.desktop = "plasma"
         with patch.object(adapter, "_fan", side_effect=[None, RuntimeError(), None]):
             self.assertEqual(apply("install"), components.FAILED)
@@ -178,6 +195,140 @@ class PowerTest(unittest.TestCase):
             self.assertEqual(service._files("power"), {})
             self.assertEqual(apply("restore"), components.COMPLETE)
             self.assertEqual(service._files("power"), files())
+
+    def _repair_old_power(self, restore):
+        import components
+        service, owner, issue, reserve, apply = self.component_service()
+        with patch.object(adapter, "_fan") as fan:
+            self.assertEqual(apply("install"), components.COMPLETE)
+            group = files()
+            launcher = "system/power/fan-service"
+            drop = "system/power/50-wdeck-fan.conf"
+            old = adapter.digest(group[launcher]).encode()
+            group[launcher] += b"\n# synthetic second release\n"
+            group[drop] = group[drop].replace(old, adapter.digest(group[launcher]).encode())
+            issue(group, 51)
+            if restore:
+                self.assertEqual(apply("update"), components.COMPLETE)
+                self.assertEqual(apply("restore"), components.COMPLETE)
+            else:
+                self.assertEqual(service.cancel(owner, *reserve("update")), components.CANCELLED)
+            before = service._load()
+            self.assertEqual(before["high"], 51)
+            adapter.HELPER.unlink()
+            self.assertEqual(service.inventory()["components"]["power"]["status"], "missing")
+            self.desktop = "gamescope"
+            self.assertEqual(apply("repair"), components.DESKTOP)
+            self.desktop = "plasma"
+            pid = lease.daemon_pid()
+            fan.reset_mock()
+            self.assertEqual(apply("repair"), components.COMPLETE)
+            self.assertEqual(lease.daemon_pid(), pid)
+            self.assertGreaterEqual(fan.call_count, 2)
+            for call in fan.call_args_list:
+                self.assertEqual(call.args, (pid, True, True))
+            self.assertEqual(service._files("power"), files())
+            after = service._load()
+            for field in ("high", "seen", "previous", "groups", "trust"):
+                self.assertEqual(before[field], after[field])
+            issue(files(), 50)
+            with self.assertRaisesRegex(RuntimeError, "older"):
+                reserve("update")
+
+    def test_repair_power_after_cancelled_newer_reservation(self):
+        self._repair_old_power(False)
+
+    def test_repair_power_after_rollback_to_signed_older_group(self):
+        self._repair_old_power(True)
+
+    def test_repair_does_not_restart_into_a_partial_group_or_undo_under_a_changed_daemon(self):
+        import components
+        service, owner, _, reserve, apply = self.component_service()
+        with patch.object(adapter, "_fan"):
+            self.assertEqual(apply("install"), components.COMPLETE)
+            pid = lease.daemon_pid()
+            adapter.HELPER.unlink()
+            with patch.object(adapter, "activate", side_effect=RuntimeError):
+                self.assertEqual(apply("repair"), components.FAILED)
+            self.assertFalse(adapter.HELPER.exists())
+            self.assertEqual(lease.daemon_pid(), pid)
+            token = reserve("repair")
+            def changed_daemon(*_):
+                lease.daemon_pid.return_value += 1
+                raise RuntimeError()
+            with patch.object(adapter, "activate", side_effect=changed_daemon):
+                self.assertEqual(service.apply(owner, *token), components.ACCEPTED)
+            with self.assertRaisesRegex(RuntimeError, "changed during repair"):
+                service.recover()
+            self.assertEqual(service._files("power"), files())
+            self.assertEqual(service.status(owner, *token), components.ACCEPTED)
+            self.assertEqual(service.lease(owner, "release", 23, 40), 0)
+            self.assertEqual(lease.daemon_pid(), pid + 1)
+
+    def test_unrelated_pending_job_allows_only_return_by_original_owner(self):
+        import components
+        service, owner, _, _, apply = self.component_service()
+        with patch.object(adapter, "_fan"):
+            self.assertEqual(apply("install"), components.COMPLETE)
+        state = service._load()
+        pending = dict(operation="1" * 32, component="armada-update")
+        state["pending"] = pending
+        state["receipts"].append(dict(operation=pending["operation"], target=service._target(pending),
+                                       uid=owner.uid, state=components.ACCEPTED))
+        service._save(state)
+        record = dict(owner=[owner.uid, 23, 40])
+        lease.save_record(record)
+        event = Mock()
+        event.poll.return_value = []
+        with patch.object(lease, "owner_event", side_effect=lambda _: nullcontext(event)), \
+                patch.object(adapter, "_caller"), patch.object(lease, "acquire") as acquire:
+            self.assertEqual(service.lease(owner, "acquire", 23, 40), 0)
+            acquire.assert_not_called()
+            with self.assertRaisesRegex(lease.Refused, "another Armada power lease"):
+                service.lease(owner, "release", 23, 41)
+            self.assertEqual(lease.record(), record)
+            self.assertEqual(service.lease(owner, "release", 23, 40), 1)
+            self.assertIsNone(lease.record())
+            self.assertEqual(service._load(), state)
+
+    def test_repair_missing_drop_only_when_factory_control_is_confirmed(self):
+        import components
+        service, _, _, _, apply = self.component_service()
+        with patch.object(adapter, "_fan"):
+            self.assertEqual(apply("install"), components.COMPLETE)
+            adapter.DROP.unlink()
+            pid = lease.daemon_pid()
+            self.changed = dict(NeedDaemonReload="yes")
+            self.assertEqual(apply("repair"), components.FAILED)
+            self.assertFalse(adapter.DROP.exists())
+            self.changed = {}
+            self.assertEqual(apply("repair"), components.COMPLETE)
+            self.assertEqual(lease.daemon_pid(), pid + 1)
+            self.assertEqual(service._files("power"), files())
+
+    def test_legacy_power_keeps_lease_until_idle_and_cannot_be_repaired_as_managed(self):
+        import components
+        legacy = files()
+        key = "system/power/lease"
+        legacy[key] = legacy[key].replace(adapter.PROTOCOL, b"# legacy interface")
+        service, owner, _, reserve, apply = self.component_service(legacy)
+        with patch.object(adapter, "_fan"), patch.object(adapter, "request") as request:
+            marker = lease.STATE / "lease"
+            marker.write_text("existing owner")
+            self.assertEqual(apply("update"), components.FAILED)
+            self.assertEqual(marker.read_text(), "existing owner")
+            self.assertEqual(service._files("power"), legacy)
+            self.assertEqual(service.lease(owner, "acquire", 22, 31), 2)
+            request.assert_not_called()
+            marker.unlink()
+            self.assertEqual(apply("update"), components.COMPLETE)
+            self.assertEqual(service._files("power"), files())
+            self.assertEqual(apply("restore"), components.COMPLETE)
+            self.assertEqual(service._files("power"), legacy)
+            adapter.HELPER.unlink()
+            with self.assertRaises(RuntimeError):
+                reserve("repair")
+            self.assertFalse(adapter.HELPER.exists())
 
     def test_guard_blocks_acquire_through_publication_and_rollback(self):
         with adapter.guard():
@@ -214,7 +365,8 @@ class PowerTest(unittest.TestCase):
     def test_interrupted_restart_blocks_rollback_writes_until_settled(self):
         adapter.before_publish()
         for delta in (dict(Job="42"), dict(ControlPID=52), dict(MainPID=0),
-                      dict(ActiveState="deactivating"), dict(SubState="stop-post")):
+                      dict(ActiveState="deactivating"), dict(SubState="stop-post"),
+                      dict(ActiveState="failed", SubState="dead", MainPID=0)):
             self.changed = delta
             with self.subTest(delta=delta), self.assertRaises(RuntimeError):
                 adapter.before_publish()
@@ -259,6 +411,13 @@ class PowerTest(unittest.TestCase):
                 link.recv.return_value = reply
                 with self.assertRaises(RuntimeError):
                     adapter.snapshot()
+            adapter.HELPER.unlink()
+            link.sendall.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "fan protocol unavailable"):
+                adapter.snapshot(repair=True)
+            link.sendall.assert_called_once_with(b"V1")
+            link.recv.return_value = b"V1"
+            self.assertEqual(adapter.snapshot(repair=True)["live_repair"]["pid"], 41)
 
     def test_config_and_thermal_mismatch_block_before_daemon_restart(self):
         before = adapter.snapshot()

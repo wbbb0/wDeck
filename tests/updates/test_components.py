@@ -628,7 +628,7 @@ class Backend(Fixture):
         state = self.service._load()
         state["groups"]["power"] = self.material.image("power", dict.fromkeys(power.targets, b"managed"))
         self.service._save(state)
-        with self.assertRaisesRegex(RuntimeError, "no protected copy"):
+        with self.assertRaisesRegex(RuntimeError, "requires managed power lease"):
             self.service.reserve(OWNER, "repair", ["power"], [])
 
     def test_power_entry_protects_dependencies_in_both_directions(self):

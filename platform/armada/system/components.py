@@ -233,7 +233,10 @@ class Components:
                 # _inspect verified the protected current image and every
                 # remaining member. Neither a legacy match nor a rollback is
                 # a source for repair. Keep the release high-water mark.
-                check(name == "armada-update" and name in state["groups"], "no protected copy")
+                check(name in state["groups"], "no protected copy")
+                if name == "power":
+                    check(self.material.adapters[name].managed(self.material.verified(name, current)),
+                          "requires managed power lease")
                 image = current
             elif action in ("install", "update", "repair"):
                 image, doc, stamp = self.material.receive(name, fds, state)
@@ -347,7 +350,10 @@ class Components:
             current, actual, _ = self._inspect(state, name)
             check(current == tx["before"] and sorted(actual) == tx["existing"], "changed")
             after = self.material.verified(name, tx["after"])
-            service = adapter.snapshot()
+            if name == "power" and tx["action"] == "repair":
+                service = adapter.snapshot(repair=True)
+            else:
+                service = adapter.snapshot()
             check(len(self.api["encode"](service)) <= 4096)
             check(self.authority.peer(slot.owner.sender) == slot.owner
                   and self.authority.peer(peer.sender) == peer, "identity changed")
@@ -388,7 +394,10 @@ class Components:
         sync = self.material.install["sync_dir"]
         # An interrupted reload can outlive the client. Recheck before both
         # forward publication and compensating writes under the same guard.
-        adapter.before_publish()
+        if name == "power" and repairs is not None:
+            adapter.before_publish(state["receipts"][-1]["service"])
+        else:
+            adapter.before_publish()
         order = list(adapter.targets)
         # The new fan launcher verifies every dependency. Install it first
         # on upgrade and keep it until last when returning to a legacy set.
@@ -456,7 +465,10 @@ class Components:
             return 0
         try:
             state = self._load()
-            if state["pending"]:
+            # An unrelated interrupted update must not strand the existing
+            # power owner. Never start a lease or touch a pending power group.
+            pending = state["pending"]
+            if pending and not (action == "release" and pending["component"] == "armada-update"):
                 return 0
             if "power" not in self.material.adapters:
                 return 2

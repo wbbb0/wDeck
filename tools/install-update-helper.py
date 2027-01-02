@@ -78,21 +78,49 @@ def read_source(source, expected):
     return data
 
 
+def stamp(info):
+    return info.st_dev, info.st_ino, info.st_mtime_ns
+
+
 def existing(path, mode):
     try:
-        s = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
-    check(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == 0 and
-          stat.S_IMODE(s.st_mode) == mode and s.st_size <= 128 * 1024,
-          "refusing to replace unexpected file " + str(path))
-    return path.read_bytes()
+    except OSError as error:
+        raise RuntimeError("cannot verify " + str(path)) from error
+    with os.fdopen(fd, "rb") as stream:
+        s = os.fstat(fd)
+        check(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == 0 and
+              stat.S_IMODE(s.st_mode) == mode and s.st_size <= 128 * 1024,
+              "refusing to replace unexpected file " + str(path))
+        data = stream.read(128 * 1024 + 1)
+        check(len(data) == s.st_size and stamp(s) == stamp(path.lstat()), "file changed " + str(path))
+        return data, stamp(s)
 
 
-def put(path, data, mode):
+def put(path, previous, data, mode):
+    check(existing(path, mode) == previous, "file changed " + str(path))
     if data is None:
-        path.unlink(missing_ok=True)
-        return
+        # Never unlink a name another administrator may have replaced. Move
+        # it aside first and verify the actual object before deleting it.
+        folder = Path(tempfile.mkdtemp(dir=path.parent, prefix=".wdeck-"))
+        moved = folder / path.name
+        try:
+            path.rename(moved)
+            try:
+                check(existing(moved, mode) == previous, "file changed " + str(path))
+            except Exception:
+                # If the name is occupied again, retain both versions.
+                os.link(moved, path, follow_symlinks=False)
+                moved.unlink()
+                raise
+            moved.unlink()
+        finally:
+            if not os.path.lexists(moved):
+                folder.rmdir()
+        return None
+    check(previous is None, "refusing replacement " + str(path))
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".wdeck-", delete=False) as temp:
         tmp = Path(temp.name)
         try:
@@ -100,7 +128,9 @@ def put(path, data, mode):
             temp.flush()
             os.fchmod(temp.fileno(), mode)
             os.fsync(temp.fileno())
-            tmp.replace(path)
+            info = os.fstat(temp.fileno())
+            os.link(tmp, path)
+            return data, stamp(info)
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -117,7 +147,8 @@ def require_maintenance(api, unit=None, base=None):
                     "-pControlPID", "-pMainPID", "-pLoadState", "-pFragmentPath", "-pDropInPaths")
     try:
         state = api["unique_fields"]([line.split("=", 1) for line in raw.decode().splitlines()])
-        check(state.get("LoadState") in ("loaded", "not-found") and state.get("DropInPaths") == ""
+        check(state.get("LoadState") in ("loaded", "not-found")
+              and api["trusted_dropins"](state.get("DropInPaths"))
               and state.get("FragmentPath") == (str(unit) if state["LoadState"] == "loaded" else ""),
               "unexpected update service")
         api["require_maintenance"](state, base)
@@ -132,27 +163,50 @@ def change(install, helper, api):
     files = [(HELPER, helper, 0o755), (UNIT, SERVICE, 0o644), (RULE, POLICY, 0o644)]
     if not install:
         files.reverse()  # revoke access before removing executable code
-    changes = []
+    expected = {}
     for path, data, mode in files:
         previous = existing(path, mode)
-        check(previous is None or previous == data, "file changed or different version " + str(path))
-        new = data if install else None
-        if previous != new:
-            changes.append((path, previous, new, mode))
+        check(previous is None or previous[0] == data, "file changed or different version " + str(path))
+        expected[path] = previous
+
+    def verify():
+        for path, _, mode in files:
+            check(existing(path, mode) == expected[path], "file changed " + str(path))
+
     require_maintenance(api)
+    verify()
     done = []
     reloading = False
     try:
-        for path, previous, data, mode in changes:
-            put(path, data, mode)
-            done.append((path, previous, mode))
+        for path, data, mode in files:
+            previous = expected[path]
+            if (previous is not None) != install:
+                expected[path] = put(path, previous, data if install else None, mode)
+                done.append((path, previous, mode))
         if done:
             require_maintenance(api)
+            verify()
         reloading = True
         systemctl("daemon-reload")
+        state = require_maintenance(api)
+        check((state["LoadState"] == "loaded") == install, "update service reload unconfirmed")
+        verify()
     except Exception:
-        for path, data, mode in reversed(done):
-            put(path, data, mode)
+        if not done:
+            raise
+        # A job may have appeared during reload. Never undo files underneath
+        # a newly active service or an unrecognized override.
+        try:
+            require_maintenance(api)
+        except Exception as error:
+            raise RuntimeError("rollback blocked, check update service and files") from error
+        conflicts = []
+        for path, previous, mode in reversed(done):
+            try:
+                put(path, expected[path], previous[0] if previous else None, mode)
+            except (OSError, RuntimeError):
+                conflicts.append(str(path))
+        check(not conflicts, "incomplete rollback, check " + ", ".join(conflicts))
         if reloading:
             systemctl("daemon-reload")
         raise

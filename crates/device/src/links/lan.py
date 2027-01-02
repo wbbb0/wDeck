@@ -53,7 +53,7 @@ def lan_list(end):
 
 
 class Observer:
-    def __init__(self, bus, owner, link, end, *, hotspot=None):
+    def __init__(self, bus, owner, link, end, *, hotspot=None, input_session=None):
         self.loop = GLib.MainLoop()
         self.invalid = False
         self.stop_requested = False
@@ -95,6 +95,8 @@ class Observer:
         self.listen(sys.stdin.fileno(), self.control)
         if hotspot:
             hotspot.attach(self)
+        if input_session is not None:
+            self.watch_login(input_session, end)
         if nm_owner(end) != owner or bus_id(end) != bus:
             fail("changed")
         context = GLib.MainContext.default()
@@ -106,6 +108,43 @@ class Observer:
             fail("unavailable")
         if self.invalid or self.stop_requested:
             fail("changed")
+
+    def watch_login(self, session, end):
+        if not session or session != os.getenv("WDECK_SESSION_ID"):
+            fail("inactive")
+        manager, login, seat = LOGIN + ".Manager", LOGIN + ".Session", LOGIN + ".Seat"
+        BUS.add_signal_receiver(self.revoke, signal_name="NameOwnerChanged",
+                                dbus_interface=dbus.BUS_DAEMON_IFACE, bus_name=dbus.BUS_DAEMON_NAME,
+                                path=dbus.BUS_DAEMON_PATH, arg0=LOGIN)
+        owner = str(bus_call("GetNameOwner", "s", (LOGIN,), end=end))
+        BUS.add_signal_receiver(self.revoke, signal_name="PrepareForSleep",
+                                dbus_interface=manager, bus_name=owner, path=LOGIN_ROOT)
+        BUS.add_signal_receiver(self.revoke, signal_name="SessionRemoved",
+                                dbus_interface=manager, bus_name=owner, path=LOGIN_ROOT, arg0=session)
+        BUS.add_signal_receiver(self.properties, signal_name="PropertiesChanged",
+                                dbus_interface=PROPERTIES, bus_name=owner, path_keyword="path")
+        # verify_session includes the platform-specific managed Ally check.
+        # Re-read through the pinned owner after subscribing to Lock too.
+        path, name = verify_session(session)
+        BUS.add_signal_receiver(self.revoke, signal_name="Lock",
+                                dbus_interface=login, bus_name=owner, path=path)
+        BUS.add_signal_receiver(self.revoke, signal_name="SeatRemoved",
+                                dbus_interface=manager, bus_name=owner, path=LOGIN_ROOT, arg0=name)
+        info = all_properties(owner, path, login, timeout=dbus_timeout(end))
+        seat_name, seat_path = info["Seat"]
+        expected = {"Id": session, "Active": True, "State": "active",
+                    "LockedHint": False, "Remote": False}
+        if (any(info.get(key) != value for key, value in expected.items())
+                or seat_name != name or name != "seat0" or int(info["User"][0]) != os.geteuid()
+                or info["Type"] not in ("wayland", "x11")
+                or prop(owner, LOGIN_ROOT, manager, "PreparingForSleep", timeout=dbus_timeout(end))
+                or tuple(prop(owner, seat_path, seat, "ActiveSession",
+                              timeout=dbus_timeout(end))) != (session, path)
+                or bus_call("GetNameOwner", "s", (LOGIN,), end=end) != owner):
+            fail("inactive")
+        self.fields[path, login] = expected | {key: info[key] for key in ("Seat", "User", "Type")}
+        self.fields[seat_path, seat] = {"ActiveSession": (session, path)}
+        self.fields[LOGIN_ROOT, manager] = {"PreparingForSleep": False}
 
     def listen(self, fd, callback):
         def receive(_fd, condition):
@@ -186,6 +225,10 @@ def dispatch(request):
         return lan_list(end)
     if op == "watch":
         Observer(bus_id(end), nm_owner(end), request["link"], end).run(None)
+        return None
+    if op == "watch_input":
+        Observer(bus_id(end), nm_owner(end), request["link"], end,
+                 input_session=request["session"] or "").run(None)
         return None
     if op == "hotspots":
         return probe(request["session"], end)

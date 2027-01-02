@@ -9,7 +9,7 @@ use std::{
     fmt,
     io::{BufRead, BufReader, Write},
     net::Ipv4Addr,
-    os::fd::AsRawFd,
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{Arc, Weak},
     time::{Duration, Instant},
@@ -73,10 +73,30 @@ pub struct Watch {
     revoked: bool,
 }
 
+impl AsFd for Watch {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.output.get_ref().as_fd()
+    }
+}
+
 impl Watch {
     pub fn start(link: &Link) -> Result<Self> {
         let (watch, ()): (_, ()) = Self::launch(
             json!({"op": "watch", "link": link}),
+            Duration::from_secs(8),
+            || true,
+        )?;
+        Ok(watch)
+    }
+
+    /// Input follows a single active, unlocked local login. Do not attach
+    /// this lease to a file share or the independent hotspot activation.
+    pub fn start_input(link: &Link, session: &str) -> Result<Self> {
+        if session.is_empty() || std::env::var("WDECK_SESSION_ID").as_deref() != Ok(session) {
+            return Err(DeviceError::Inactive);
+        }
+        let (watch, ()): (_, ()) = Self::launch(
+            json!({"op": "watch_input", "link": link, "session": session}),
             Duration::from_secs(8),
             || true,
         )?;
@@ -100,7 +120,12 @@ impl Watch {
         if !live() {
             return Err(DeviceError::Cancelled);
         }
-        let mut child = adapter()
+        let mut cmd = if request["op"] == "watch_input" {
+            command::platform_command(ADAPTER)
+        } else {
+            adapter()
+        };
+        let mut child = cmd
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|_| DeviceError::Unavailable)?;

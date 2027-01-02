@@ -2098,7 +2098,7 @@ impl Core {
     }
 
     pub(super) fn import_reply(&mut self, id: &str, key: &str, items: Vec<Outcome>) -> Result<()> {
-        self.apply_import_result(items, true, (key == "back").then_some(id))
+        self.apply_import_result(items, true, matches!(key, "back" | "park").then_some(id))
     }
 
     fn apply_import_result(

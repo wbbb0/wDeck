@@ -9,7 +9,7 @@ pub(super) struct AddPage {
 impl AddPage {
     pub(super) fn page(&self, pending: bool, failed: bool) -> Page {
         let mut page = Page::new("network-discovery", "添加网络连接").style(Style::Browser);
-        page.push(action("manual", "手动添加 SMB"));
+        page.push(action("manual", "手动添加 SMB").child());
         page.note = if pending {
             "正在查找局域网共享…"
         } else if failed {
@@ -36,10 +36,14 @@ impl AddPage {
                     format!("{address}  ·  {}", host.details),
                 )
             };
-            page.push(action(&format!("discovered.{index}"), title).note(detail));
+            page.push(
+                action(&format!("discovered.{index}"), title)
+                    .child()
+                    .note(detail),
+            );
         }
-        page.push(action("webdav", "添加 WebDAV"));
-        page.push(action("ftps", "添加 FTP(S)"));
+        page.push(action("webdav", "添加 WebDAV").child());
+        page.push(action("ftps", "添加 FTP(S)").child());
         page
     }
 }
@@ -171,6 +175,7 @@ mod tests {
         let page = network.add.as_ref().unwrap().page(false, false);
         assert_eq!(page.fields[0].key, "manual");
         assert_eq!(page.fields[1].label, "My NAS");
+        assert!(page.fields.iter().all(|f| f.control == Control::Link));
         assert_eq!(page.fields[1].detail, "192.0.2.8:1445  ·  Linux");
         assert_eq!(page.fields[2].key, "webdav");
         assert_eq!(page.fields[3].key, "ftps");

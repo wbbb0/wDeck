@@ -51,6 +51,13 @@ pub(super) fn send(c: &mut Context, cmd: NetworkCommand) {
 fn action(key: &str, label: &str) -> Field {
     Field::new(key, label).action()
 }
+fn change_account_entry(key: &str, picker: bool) -> Field {
+    if picker {
+        action(key, "在文件管理中更换账号")
+    } else {
+        action(key, "更换账号").jump()
+    }
+}
 fn menu(label: &str) -> Page {
     Page::new("network-menu", label).style(Style::Dialog)
 }
@@ -483,14 +490,11 @@ impl Network {
             credentials::status(item),
         );
         page.push(action("open", "打开").child());
-        page.push(action(
-            "login-edit",
-            if ep.user.is_empty() {
-                "更换账号"
-            } else {
-                "重新输入密码"
-            },
-        ));
+        page.push(if ep.user.is_empty() {
+            change_account_entry("login-edit", picker)
+        } else {
+            action("login-edit", "重新输入密码")
+        });
         page.push(action("password-forget", "忘记密码"));
         if picker {
             self.menu = Some(info.clone());

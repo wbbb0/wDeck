@@ -226,14 +226,7 @@ impl Network {
         };
         if issue.error == NetworkError::Denied {
             page.push(action("issue-check", "检查权限"));
-            page.push(action(
-                "issue-account",
-                if picker {
-                    "在文件管理中更换账号"
-                } else {
-                    "更换账号"
-                },
-            ));
+            page.push(change_account_entry("issue-account", picker));
         }
         if issue.error == NetworkError::Vault && !item.info.endpoint.user.is_empty() {
             page.push(action("issue-session", "仅本次使用"));
@@ -244,7 +237,7 @@ impl Network {
         } else if self.path.is_some() {
             page.push(action("retry", "重新连接"));
         }
-        page.push(action("issue-manage", "管理连接"));
+        page.push(action("issue-manage", "管理连接").menu());
     }
 
     pub(super) fn issue_action(&mut self, c: &mut Context, key: &str, picker: bool) {
@@ -313,7 +306,14 @@ mod tests {
         let mut page = Page::default();
         network.recovery(&mut page, false);
         assert_eq!(page.fields[0].key, "issue-check");
-        assert!(page.field("issue-account").is_some());
+        assert_eq!(page.field("issue-account").unwrap().control, Control::Jump);
+        assert_eq!(page.field("issue-manage").unwrap().control, Control::Menu);
+        let mut picker_page = Page::default();
+        network.recovery(&mut picker_page, true);
+        assert_eq!(
+            picker_page.field("issue-account").unwrap().control,
+            Control::Action
+        );
         assert!(page.field("issue-login").is_none());
         network.catalog.as_mut().unwrap()[0].blocked = true;
         let mut page = Page::default();

@@ -500,13 +500,14 @@ impl Core {
         }
     }
 
-    pub(super) fn file_base_changed(&mut self, role: Option<Role>) {
-        if role != Some(Role::Files)
-            && self
-                .file_requests
-                .visit
-                .as_ref()
-                .is_some_and(|v| v.provider.is_some())
+    // Nested destinations can temporarily cover Files. Consume the visit
+    // only after the original caller actually becomes the base again.
+    pub(super) fn file_base_changed(&mut self, task: &str) {
+        if self
+            .file_requests
+            .visit
+            .as_ref()
+            .is_some_and(|v| v.provider.is_some() && v.owner.task == task)
         {
             self.end_file_visit();
         }
@@ -541,7 +542,10 @@ impl Core {
                 _ => self.pages.view_ref(role) == visit.view.as_ref(),
             };
         if !valid {
-            return self.back_from_app(Role::Files);
+            // The caller vanished. Do not close an ordinary tab (or the
+            // whole client) on the authority of the old navigation request.
+            self.end_file_visit();
+            return self.show_home();
         }
         let task = owner.task.clone();
         self.resume_management_source(&task)
@@ -1208,6 +1212,11 @@ mod tests {
     #[test]
     #[ignore = "requires isolated Xvfb and built Files"]
     fn storage_actor_ordinary_folder_returns_only_to_its_live_origin() -> Result<()> {
+        ordinary_folder_return(true)?;
+        ordinary_folder_return(false)
+    }
+
+    fn ordinary_folder_return(live: bool) -> Result<()> {
         ensure!(enabled("WD_ISOLATED"), "isolated only");
         if !crate::test_process::isolated()? {
             return Ok(());
@@ -1238,14 +1247,29 @@ mod tests {
         assert_eq!(visit.view, Some(View::Storage));
         assert!(!core.file_requests.has_delegation());
         let request = visit.request;
+        core.file_base_changed("settings");
+        core.file_base_changed(files.task());
+        assert_eq!(core.file_requests.visit.as_ref().unwrap().request, request);
         let generation = core.focus.epoch;
         core.return_file_visit(epoch + 1, generation, request)?;
         core.return_file_visit(epoch, generation + 1, request)?;
         core.return_file_visit(epoch, generation, request + 1)?;
         assert!(core.waiting.is_none());
+        if !live {
+            let owner = &mut core.file_requests.visit.as_mut().unwrap().owner;
+            owner.epoch = Some(owner.epoch.unwrap_or_default() + 1);
+            core.return_file_visit(epoch, generation, request)?;
+            assert!(core.file_requests.visit.is_none());
+            assert_eq!(core.ui.epoch(files), Some(epoch));
+            assert_eq!(
+                pages::present_actor(&mut core, Role::Home)?,
+                Role::Home.task()
+            );
+            return Ok(());
+        }
         core.return_file_visit(epoch, generation, request)?;
         assert_eq!(pages::present_actor(&mut core, pages::STORAGE)?, task);
-        core.file_base_changed(Some(pages::STORAGE));
+        core.file_base_changed(&task);
         assert!(core.file_requests.visit.is_none());
         assert_eq!(core.pages.view(pages::STORAGE), Some(View::Storage));
         Ok(())

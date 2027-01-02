@@ -13,6 +13,7 @@ pub(super) struct Arbitration {
     held: bool,
     trusted: bool,
     work: Option<Work>,
+    drag: Option<(remote::Target, remote::Button)>,
     sticks: BTreeMap<u64, StickState>,
 }
 
@@ -33,6 +34,16 @@ impl Engine {
     fn remote_stop(&mut self, c: &Control) {
         let epoch = std::mem::take(&mut self.remote.epoch);
         c.cancel_epoch(epoch);
+        if let Some((target, button)) = self.remote.drag.take() {
+            self.event(InputEvent::RemotePointer {
+                generation: target.generation,
+                window: target.window,
+                epoch,
+                button,
+                pressed: false,
+                point: None,
+            });
+        }
         self.cancel(|s| s == Source::Remote);
         if let Some(w) = self.remote.work.take() {
             let result = if w.sent != 0 {
@@ -272,6 +283,48 @@ impl Engine {
                 }
             }
         }
+        if let (Host::Internal { .. }, Action::Button(button, pressed)) =
+            (target.host, work.action())
+        {
+            let (button, pressed) = (*button, *pressed);
+            let destination = Destination::Output(OutputButton::Mouse(button.into()));
+            let allowed = if pressed {
+                self.remote.drag.is_none()
+                    && !self.holds.iter().any(|h| h.destination == destination)
+            } else {
+                self.remote.drag == Some((target, button))
+            };
+            let point = if allowed {
+                backend.remote_point(button.into(), &valid)
+            } else {
+                Ok(None)
+            };
+            return match point {
+                Ok(Some(point)) if valid() => {
+                    self.remote.drag = pressed.then_some((target, button));
+                    self.event(InputEvent::RemotePointer {
+                        generation: target.generation,
+                        window: target.window,
+                        epoch,
+                        button,
+                        pressed,
+                        point: Some(point),
+                    });
+                    c.finish(work, Outcome::Sent);
+                    Ok(true)
+                }
+                Ok(_) => {
+                    self.remote.work = Some(work);
+                    self.remote_stop(c);
+                    Ok(true)
+                }
+                Err(e) => {
+                    c.finish(work, Outcome::Rejected);
+                    self.remote_stop(c);
+                    Err(e)
+                }
+            };
+        }
         let step = match *work.action() {
             Action::Text(_) => work.plan.as_ref().unwrap()[work.sent],
             Action::Move(x, y) => Step::Move(x, y),
@@ -298,7 +351,7 @@ impl Engine {
         let reject = match step {
             Step::Mouse(_, true) => occupied || observation.direct_mouse,
             Step::Mouse(_, false) => !owned,
-            Step::Click(_) => occupied,
+            Step::Click(_) => occupied || self.remote.drag.is_some(),
             _ => false,
         };
         let result = if reject || !valid() {

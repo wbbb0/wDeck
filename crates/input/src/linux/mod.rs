@@ -92,6 +92,22 @@ impl LinuxBackend {
     }
 }
 
+impl LinuxBackend {
+    fn remote_output<T>(
+        &mut self,
+        valid: &dyn Fn() -> bool,
+        submit: impl FnOnce(&mut output::Output, &mut dyn FnMut() -> bool) -> Result<T, OutputLoss>,
+    ) -> Result<T, OutputLoss> {
+        let expected = self.output_seat;
+        submit(&mut self.output, &mut || {
+            valid()
+                && self.seat.as_mut().is_none_or(|s| s.can_inject(expected))
+                && wait(&mut self.poll_fds, Some(Duration::ZERO)).is_ok()
+                && self.poll_fds.iter().all(|fd| fd.revents == 0)
+        })
+    }
+}
+
 impl Backend for LinuxBackend {
     fn set_wake(&mut self, wake: Arc<Wake>) {
         self.wake = Some(wake);
@@ -341,18 +357,19 @@ impl Backend for LinuxBackend {
     fn remote_plan(&mut self, text: &str) -> Result<Option<Vec<remote::Step>>, OutputLoss> {
         self.output.remote_plan(text)
     }
+    fn remote_point(
+        &mut self,
+        button: MouseButton,
+        valid: &dyn Fn() -> bool,
+    ) -> Result<Option<(i16, i16)>, OutputLoss> {
+        self.remote_output(valid, |out, ready| out.remote_point(button, ready))
+    }
     fn remote_write(
         &mut self,
         step: remote::Step,
         valid: &dyn Fn() -> bool,
     ) -> Result<bool, OutputLoss> {
-        let expected = self.output_seat;
-        self.output.remote_write(step, || {
-            valid()
-                && self.seat.as_mut().is_none_or(|s| s.can_inject(expected))
-                && wait(&mut self.poll_fds, Some(Duration::ZERO)).is_ok()
-                && self.poll_fds.iter().all(|fd| fd.revents == 0)
-        })
+        self.remote_output(valid, |out, ready| out.remote_write(step, ready))
     }
     fn poll(&mut self, now: Instant, modifier: Option<Button>, batch: &mut Batch) {
         if !self.authorized() {

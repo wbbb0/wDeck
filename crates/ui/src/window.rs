@@ -86,9 +86,42 @@ pub(super) struct Contacts {
     pointer: std::cell::Cell<Option<Touch>>,
     drain: std::cell::Cell<TouchDrain>,
     mouse: std::cell::Cell<u8>,
+    remote: std::cell::Cell<Option<(u64, u64, RemoteButton)>>,
     keys: std::cell::RefCell<
         std::collections::HashSet<i_slint_backend_winit::winit::keyboard::PhysicalKey>,
     >,
+}
+
+// Separate the Slint gesture from the X server button state. A canceled
+// remote drag must not turn into a release over the original control.
+pub(super) fn remote_pointer(
+    generation: u64,
+    epoch: u64,
+    button: RemoteButton,
+    pressed: bool,
+    point: Option<(i16, i16)>,
+) {
+    let Some((w, contacts, live)) = RT.with(|slot| {
+        let rt = slot.try_borrow().ok()?;
+        let c = &rt.as_ref()?.c;
+        let live = c.active
+            && c.w.get_active()
+            && c.frame.input_open()
+            && !c.remote_suspended()
+            && c.link.generation == generation
+            && epoch != 0
+            && !c.role.is_layer()
+            && c.role != Role::Bottom;
+        Some((c.w.clone_strong(), c.contacts.clone(), live))
+    }) else {
+        return;
+    };
+    contacts.remote_pointer(
+        &w,
+        (generation, epoch, button),
+        pressed,
+        point.filter(|_| live),
+    );
 }
 
 impl Contacts {
@@ -99,12 +132,13 @@ impl Contacts {
         self.keyboard.set(None);
         self.pointer.set(None);
         self.mouse.set(0);
+        self.remote.set(None);
         self.keys.borrow_mut().clear();
     }
 
     pub(super) fn interrupt(&self, w: &Deck) {
         let touch = self.pointer.take();
-        let pressed = self.mouse.get() != 0;
+        let pressed = self.mouse.get() != 0 || self.remote.get().is_some();
         self.revoke();
         if pressed || touch.is_some() {
             w.window()
@@ -189,6 +223,55 @@ impl Contacts {
             ElementState::Pressed if key.repeat || synthetic => held.contains(&key.physical_key),
             ElementState::Pressed => held.insert(key.physical_key),
             ElementState::Released => held.remove(&key.physical_key),
+        }
+    }
+
+    pub(super) fn cancel_remote(&self, w: &Deck) {
+        if self.remote.take().is_some() {
+            cancel_slider(w);
+            w.invoke_cancel_popups();
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerExited);
+        }
+    }
+
+    fn remote_pointer(
+        &self,
+        w: &Deck,
+        owner: (u64, u64, RemoteButton),
+        pressed: bool,
+        point: Option<(i16, i16)>,
+    ) {
+        use slint::platform::{PointerEventButton, WindowEvent as Input};
+        let Some((x, y)) = point else {
+            if self.remote.get() == Some(owner) {
+                self.cancel_remote(w);
+            }
+            return;
+        };
+        let button = match owner.2 {
+            RemoteButton::Left => PointerEventButton::Left,
+            RemoteButton::Right => PointerEventButton::Right,
+            RemoteButton::Middle => PointerEventButton::Middle,
+        };
+        let position = slint::PhysicalPosition::new(i32::from(x), i32::from(y))
+            .to_logical(w.window().scale_factor());
+        if pressed {
+            if self.mouse.get() != 0
+                || self.pointer.get().is_some()
+                || self.drain.get() != TouchDrain::Idle
+                || self.remote.get().is_some()
+                || (w.get_editing() && owner.2 == RemoteButton::Middle)
+            {
+                return;
+            }
+            self.remote.set(Some(owner));
+            w.window()
+                .dispatch_event(Input::PointerPressed { position, button });
+        } else if self.remote.get() == Some(owner) {
+            self.remote.set(None);
+            w.window()
+                .dispatch_event(Input::PointerReleased { position, button });
         }
     }
 
@@ -425,6 +508,21 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     let native = contacts.clone();
     let on_window_event = move |event: &WindowEvent| {
         let blocked = super::frame::blocked(event);
+        if native.remote.get().is_some()
+            && matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } | WindowEvent::Touch(_)
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::KeyboardInput { .. }
+            )
+        {
+            if let Some(w) = weak.upgrade() {
+                native.cancel_remote(&w);
+            }
+        }
         if let WindowEvent::Touch(touch) = event {
             if native.drain.get() == TouchDrain::Cancelling {
                 return EventResult::Propagate;
@@ -939,6 +1037,16 @@ mod tests {
             opens.set(opens.get() + 1);
         });
         let contacts = Contacts::default();
+        let remote = (1, 4, RemoteButton::Left);
+        let card = Some((160, 120));
+        contacts.remote_pointer(&w, remote, true, card);
+        contacts.remote_pointer(&w, remote, false, None);
+        contacts.remote_pointer(&w, remote, false, card);
+        assert_eq!(taps.get(), 0);
+        contacts.remote_pointer(&w, remote, true, card);
+        contacts.remote_pointer(&w, remote, false, card);
+        assert_eq!(taps.replace(0), 1);
+        sample_presentation(&w);
         let tap = |id, end, position| {
             let button = PointerEventButton::Left;
             assert!(contacts.allow(id, TouchPhase::Started, false));

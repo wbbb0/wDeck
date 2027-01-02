@@ -1263,6 +1263,17 @@ pub fn request_render() {
 }
 
 fn dispatch(action: Action) {
+    if let Action::Receive(Event::RemotePointer {
+        generation,
+        epoch,
+        button,
+        pressed,
+        point,
+    }) = action
+    {
+        window::remote_pointer(generation, epoch, button, pressed, point);
+        return;
+    }
     RT.with(|slot| {
         let Ok(mut guard) = slot.try_borrow_mut() else {
             // Slint may emit another callback during focus or layout. Queue
@@ -1986,6 +1997,7 @@ impl Runtime {
                 }
                 if changed {
                     c.insertion = Default::default();
+                    c.contacts.cancel_remote(&c.w);
                     c.cancel_tune();
                     c.cancel_picker_press();
                     if active {

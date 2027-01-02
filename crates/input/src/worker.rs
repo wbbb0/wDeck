@@ -192,6 +192,13 @@ pub(crate) trait Backend: Send + 'static {
     fn remote_plan(&mut self, _text: &str) -> Result<Option<Vec<remote::Step>>, OutputLoss> {
         Ok(None)
     }
+    fn remote_point(
+        &mut self,
+        _button: MouseButton,
+        _valid: &dyn Fn() -> bool,
+    ) -> Result<Option<(i16, i16)>, OutputLoss> {
+        Ok(None)
+    }
     fn remote_write(
         &mut self,
         _step: remote::Step,
@@ -252,6 +259,13 @@ struct FakeBackend {
 }
 
 impl Backend for FakeBackend {
+    fn remote_point(
+        &mut self,
+        _button: MouseButton,
+        valid: &dyn Fn() -> bool,
+    ) -> Result<Option<(i16, i16)>, OutputLoss> {
+        Ok(valid().then_some((0, 0)))
+    }
     fn remote_observation(&self) -> remote::Observation {
         remote::Observation {
             trusted: true,

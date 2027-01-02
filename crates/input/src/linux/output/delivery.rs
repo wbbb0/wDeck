@@ -70,16 +70,53 @@ impl Output {
         step: Step,
         mut authorized: impl FnMut() -> bool,
     ) -> Result<bool, OutputLoss> {
+        self.remote_checked(!matches!(step, Step::Move(..)), false, |x, window, base| {
+            x.remote_group(step, window, base, &mut authorized)
+        })
+    }
+
+    // Slint owns the grab for a sustained internal button. Read the exact
+    // application-relative position while the focus and hit tests are stable.
+    pub(crate) fn remote_point(
+        &mut self,
+        button: MouseButton,
+        mut authorized: impl FnMut() -> bool,
+    ) -> Result<Option<(i16, i16)>, OutputLoss> {
+        self.remote_checked(false, None, |x, window, base| {
+            let mouse = xproto::BUTTON_PRESS_EVENT;
+            let code = mouse_code(button);
+            if !x.hit_test(window, base.is_some_and(Cell::get), false)?
+                || x.held.contains(&(mouse, code))
+                || recovery::down(&x.connection, x.root, mouse, code)?
+            {
+                return Ok(None);
+            }
+            let point = x
+                .connection
+                .query_pointer(window)
+                .map_err(xerror)?
+                .reply()
+                .map_err(xerror)?;
+            Ok(authorized().then_some((point.win_x, point.win_y)))
+        })
+    }
+
+    fn remote_checked<T: Copy>(
+        &mut self,
+        rescue: bool,
+        rejected: T,
+        action: impl FnOnce(&mut X11, u32, Option<&Cell<bool>>) -> Result<T, OutputLoss>,
+    ) -> Result<T, OutputLoss> {
         self.ready()?;
         let end = self.end();
         let Some(window) = self.window else {
-            return Ok(false);
+            return Ok(rejected);
         };
         let Some(x) = self.x11.as_mut() else {
-            return Ok(false);
+            return Ok(rejected);
         };
         let timer = self.timer.as_ref().unwrap();
-        if x.rescue.is_none() && !matches!(step, Step::Move(..)) {
+        if x.rescue.is_none() && rescue {
             x.rescue = Some(Rescue::new(
                 x,
                 &mut self.connector,
@@ -95,7 +132,11 @@ impl Output {
             .map_err(xerror)?
             .check()
             .map_err(xerror)?;
-        let result = x.remote_group(step, window, base, &mut authorized);
+        let result = match x.check_focus(window, base, false) {
+            Ok(()) => action(x, window, base),
+            Err(OutputLoss::FocusChanged | OutputLoss::TargetGone) => Ok(rejected),
+            Err(e) => Err(e),
+        };
         let ungrab = x
             .connection
             .ungrab_server()
@@ -149,11 +190,6 @@ impl X11 {
         base: Option<&Cell<bool>>,
         authorized: &mut impl FnMut() -> bool,
     ) -> Result<bool, OutputLoss> {
-        match self.check_focus(window, base, false) {
-            Ok(()) => (),
-            Err(OutputLoss::FocusChanged | OutputLoss::TargetGone) => return Ok(false),
-            Err(e) => return Err(e),
-        }
         let key = xproto::KEY_PRESS_EVENT;
         let mouse = xproto::BUTTON_PRESS_EVENT;
         match step {
@@ -295,6 +331,10 @@ mod tests {
         }
         assert!(!out.remote_write(plan[0], || false).unwrap());
         point(50);
+        assert_eq!(
+            out.remote_point(MouseButton::Left, || true).unwrap(),
+            Some((50, 60))
+        );
         assert!(out
             .remote_write(Step::Click(MouseButton::Left), || true)
             .unwrap());
@@ -302,6 +342,7 @@ mod tests {
             .remote_write(Step::Mouse(MouseButton::Middle, true), || true)
             .unwrap());
         point(320);
+        assert_eq!(out.remote_point(MouseButton::Left, || true).unwrap(), None);
         assert!(out
             .remote_write(Step::Mouse(MouseButton::Middle, false), || true)
             .unwrap());

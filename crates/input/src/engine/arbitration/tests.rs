@@ -14,6 +14,13 @@ struct Sink {
     delivered: Vec<Step>,
 }
 impl Backend for Sink {
+    fn remote_point(
+        &mut self,
+        _button: MouseButton,
+        valid: &dyn Fn() -> bool,
+    ) -> Result<Option<(i16, i16)>, OutputLoss> {
+        Ok(valid().then_some((51, 20)))
+    }
     fn remote_observation(&self) -> Observation {
         self.obs
     }
@@ -366,7 +373,15 @@ fn incomplete_reports_revoke_editor_and_drag_before_waiting_for_order() {
     assert_eq!(blocked.try_recv().unwrap(), Outcome::Rejected);
     assert_eq!(s.epoch(), 0);
     assert!(s.engine.holds.is_empty());
-    assert!(!s.engine.effects.is_empty());
+    assert!(s.engine.remote.drag.is_none());
+    assert!(matches!(
+        s.engine.effects.last(),
+        Some(Effect::Event(InputEvent::RemotePointer {
+            point: None,
+            pressed: false,
+            ..
+        }))
+    ));
     s.obs.pending = false;
     s.obs.activity = true;
     s.tick(0, vec![]);

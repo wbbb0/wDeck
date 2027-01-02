@@ -2234,6 +2234,12 @@ fn overlay_chords_are_scoped_to_an_awake_confirmed_target() {
 
 #[test]
 fn configured_shortcut_uses_paired_nodes_in_each_mode_and_fixed_ui_navigation() {
+    for action in [SystemAction::ToggleKeyboard, SystemAction::RemoteInput] {
+        paired_shortcut(action);
+    }
+}
+
+fn paired_shortcut(action: SystemAction) {
     let now = Instant::now();
     for (target, preset) in [
         (GAME, Preset::desktop()),
@@ -2259,7 +2265,14 @@ fn configured_shortcut_uses_paired_nodes_in_each_mode_and_fixed_ui_navigation() 
         attach_at(&mut engine, 2, "inputplumber:xb360", vec![], [0.; 6], now);
         attach(&mut engine, 3, vec![], [0.; 6], now);
         assert!(preset.validate().is_ok());
-        focus(&mut engine, target, with_keyboard(preset));
+        let mut preset = preset;
+        preset.fn_bindings.insert(
+            Button::Up,
+            Binding::System {
+                action: action.clone(),
+            },
+        );
+        focus(&mut engine, target, preset);
         let shortcut = if engine.mapped_mode() {
             engine.set_mapped_sources(Some([2, 1]));
             engine.private_route.request = Some(1);
@@ -2267,12 +2280,12 @@ fn configured_shortcut_uses_paired_nodes_in_each_mode_and_fixed_ui_navigation() 
             InputEvent::MappedSystem {
                 request: 1,
                 generation: 1,
-                action: SystemAction::ToggleKeyboard,
+                action: action.clone(),
             }
         } else {
             InputEvent::System {
                 generation: 1,
-                action: SystemAction::ToggleKeyboard,
+                action: action.clone(),
             }
         };
         take(&mut engine);

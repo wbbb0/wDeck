@@ -1608,6 +1608,7 @@ impl Core {
         match action {
             Action::SwitchApplication { .. } => Ok(()), // Requires the originating route.
             Action::ToggleKeyboard => self.toggle_keyboard(),
+            Action::RemoteInput => self.open_remote_input(),
             Action::Home => self.show_home(),
             Action::Previous => self.previous(),
             Action::Switcher => self.toggle(Role::Switcher),
@@ -1790,6 +1791,14 @@ impl Core {
                 action,
             } if self.accepts_mapped_system(generation, request, action) => {
                 self.mapped_action(action)?;
+            }
+            InputEvent::System {
+                generation,
+                action: wdeck_input::SystemAction::RemoteInput,
+            } if self.monitor.route.epoch() != Some(generation)
+                && self.shortcut_page(generation, false).is_some() =>
+            {
+                self.open_remote_input()?;
             }
             InputEvent::System { generation, action } if self.accepts_layout_system(generation) => {
                 self.mapped_action(action)?;

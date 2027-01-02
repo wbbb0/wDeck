@@ -71,7 +71,7 @@ fn validate(patch: &LayoutPatch) -> Result<()> {
                     | Some(
                         Binding::Disabled
                         | Binding::System {
-                            action: SystemAction::ToggleKeyboard,
+                            action: SystemAction::ToggleKeyboard | SystemAction::RemoteInput,
                         },
                     ) => false,
                     Some(Binding::SwitchApplication { id }) => {

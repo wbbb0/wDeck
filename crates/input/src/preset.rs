@@ -282,6 +282,7 @@ choices!(SystemAction {
     PowerMenu,
     ToggleKeyboard,
     Screenshot,
+    RemoteInput,
 }
     /// Worker-local reference into the current session's application table.
     #[serde(skip)]
@@ -323,7 +324,9 @@ impl Binding {
             self,
             Self::SwitchApplication { .. }
                 | Self::System {
-                    action: SystemAction::ToggleKeyboard | SystemAction::SwitchApplication { .. }
+                    action: SystemAction::ToggleKeyboard
+                        | SystemAction::RemoteInput
+                        | SystemAction::SwitchApplication { .. }
                 }
         )
     }
@@ -772,7 +775,10 @@ impl Preset {
             (
                 OutputMode::Gamepad,
                 Binding::System {
-                    action: SystemAction::ToggleKeyboard | SystemAction::SwitchApplication { .. },
+                    action:
+                        SystemAction::ToggleKeyboard
+                        | SystemAction::RemoteInput
+                        | SystemAction::SwitchApplication { .. },
                 },
             ) => true,
             (OutputMode::Gamepad, Binding::GamepadButton { button }) => button.virtual_target(),

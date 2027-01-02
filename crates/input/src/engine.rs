@@ -1649,7 +1649,7 @@ impl Engine {
                 action: SystemAction::ToggleKeyboard,
             } if !self.mapped_mode() || self.mapped.includes(id) => Some(binding.into()),
             Binding::System {
-                action: SystemAction::SwitchApplication { .. },
+                action: SystemAction::SwitchApplication { .. } | SystemAction::RemoteInput,
             } if !keyboard => Some(binding.into()),
             Binding::Disabled if !keyboard => Some(BindingAction::Disabled),
             _ if fn_layer && binding.shortcut() => Some(BindingAction::Disabled),
@@ -1687,7 +1687,10 @@ impl Engine {
                 };
                 if action == SystemAction::ToggleKeyboard {
                     self.toggle_keyboard(source, device, now);
-                } else if matches!(action, SystemAction::SwitchApplication { .. }) {
+                } else if matches!(
+                    action,
+                    SystemAction::SwitchApplication { .. } | SystemAction::RemoteInput
+                ) {
                     if let Source::Pad(id, button) = source {
                         self.devices.get_mut(&id).unwrap().blocked.insert(button);
                     }

@@ -14,6 +14,7 @@ pub fn direction_title(action: SystemAction) -> Option<&'static str> {
         SystemAction::Switcher => "多任务",
         SystemAction::Previous => "上一个应用",
         SystemAction::ToggleKeyboard => TOUCH_KEYBOARD_LABEL,
+        SystemAction::RemoteInput => REMOTE_INPUT_LABEL,
         SystemAction::Mute => "切换静音",
         SystemAction::DoNotDisturb => "免打扰",
         SystemAction::Home => "返回主页",

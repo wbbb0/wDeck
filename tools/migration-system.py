@@ -173,6 +173,16 @@ def service(api):
         raise Deferred("未能核实管理服务的响应，请保留材料并重新核对。") from None
 
 
+def available_target(api, journal, target):
+    # The discard record precedes every unlink. A complete tree is not
+    # sufficient evidence that a prepared release is still eligible.
+    try:
+        record = journal.advisory_record()
+    except (OSError, api["Failure"], ValueError, SystemExit):
+        return False
+    return not (record and "cleanup" in record and record["release"] == target)
+
+
 def plan(inventory, targets):
     check(not inventory["pending"], "有系统操作待核实，完成前不能继续。")
     changes = {}
@@ -188,12 +198,18 @@ def plan(inventory, targets):
     return changes
 
 
-def describe(inventory, changes):
+def describe(inventory, changes, candidate=True):
     lines = []
     for name, label in GROUP.items():
         item = inventory["components"][name]
         action = changes.get(name)
-        note = ACTION[action] if action else STATE[item["status"]]
+        note = STATE[item["status"]]
+        if action in ("install", "update"):
+            # Inventory does not disclose the protected release high-water
+            # mark. Reserve must confirm eligibility before we offer a write.
+            note += "，待核对版本" if candidate else "，请核对新版发行文件"
+        elif action:
+            note = ACTION[action]
         if item["digest"]:
             note += " · " + item["digest"][:12]
         lines.append(f"{label}　{note}")
@@ -239,9 +255,18 @@ class Setup:
             return selected == self.target["tag"]
         j = self.journal
         return (j.trust["key"] == self.key and j.trust["channel"] == "stable"
+                and available_target(self.api, j, self.target)
                 and selected == j.data["current"]["tag"]
                 and (self.target == j.installable_prepared()
                      or self.target == j.data["current"] and j.data["pending"] is None))
+
+    def candidate(self, stamp):
+        j = self.journal
+        if not hasattr(j, "data"):  # Initial setup before frontend enrollment.
+            return True
+        return (j.maintenance_candidate(self.target)
+                and (self.target["serial"] != j.data["high"] or stamp == j.data["seen"]
+                     or j.data["seen"] is None and self.target == j.data["current"]))
 
     def layouts(self):
         api, j = self.api, self.journal
@@ -299,7 +324,8 @@ class Setup:
             scratch = Path(tmp)
             doc, stamp = api["manifest"]({"channel": "stable", "key": self.key}, scratch, str(source))
             check(doc["kind"] == "wdeck-release-2" and api["release"](doc) == self.target
-                  and stamp == self.identity["manifest"], "发行文件与本次工具不符。")
+                  and stamp == self.identity["manifest"] and self.candidate(stamp),
+                  "发行文件与本次工具或本机登记不符。")
             paths = (scratch / "release.json", scratch / "release.sig",
                      source / ("bundle" if retained else doc["tag"] + ".tar.xz"))
             streams = [stack.enter_context(os.fdopen(os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW),
@@ -336,6 +362,11 @@ class Setup:
         return GROUP[receipt["group"]] + RESULT[3]
 
     def change(self, inventory, group, action, digest, fds, layouts):
+        def current():
+            return (desktop() and self.layouts() == layouts
+                    and (not fds or self.candidate(self.identity["manifest"])))
+
+        check(current())
         with service(self.api) as client:
             check(client.inventory() == inventory)
             binding = client.reserve(group, action, fds)
@@ -349,7 +380,7 @@ class Setup:
                 if action == "restore":
                     message += "\n恢复到上次登记的状态，可能移除此服务。"
                 approved = self.choose(message + "\n请在系统窗口中授权。", {"yes": ACTION[action]})
-                check(desktop() and self.layouts() == layouts and client.inventory() == inventory)
+                check(current() and client.inventory() == inventory)
             except BaseException:
                 client.command("Cancel", binding)
                 raise
@@ -369,16 +400,22 @@ class Setup:
             if os.path.lexists(self.receipt):
                 return self.resume()
             layouts = self.layouts()
+            candidate = self.candidate(self.identity["manifest"])
             inventory = self.api["system_inventory"]()
             if inventory is None:
+                check(candidate, "请核对新版发行文件与管理服务。")
                 self.admin("setup")
                 with service(self.api) as client:
                     inventory = client.inventory()
             targets = {item["id"]: item["digest"] for item in layouts[0]["components"]}
-            changes = plan(inventory, targets)
-            options = {}
+            proposed = plan(inventory, targets)
+            # A protected repair needs neither the archive nor another
+            # component's approval, even after a frontend rollback.
+            options = {"repair:" + name: "修复" + GROUP[name]
+                       for name, action in proposed.items() if action == "repair"}
+            changes = {name: action for name, action in proposed.items() if action != "repair" and candidate}
             if changes:
-                options["apply"] = "完成设置" if full else "补齐、更新或修复"
+                options["apply"] = "核对发行文件并申请变更"
             if not full:
                 for name, item in inventory["components"].items():
                     if item["status"] == "enabled":
@@ -386,15 +423,17 @@ class Setup:
                     if item["rollback"] and item["status"] in ("enabled", "absent"):
                         options["restore:" + name] = "撤销" + GROUP[name] + "上次变更"
                 if administrator(self.api, self.identity):
-                    options["setup"] = "核对并更新管理服务"
+                    if candidate:
+                        options["setup"] = "核对管理服务版本"
                     if all(x["status"] == "absent" for x in inventory["components"].values()):
                         options["revoke"] = "移除管理服务"
-            description = describe(inventory, changes)
+            description = describe(inventory, proposed, candidate)
             if not options:
                 return description + "\n当前没有可执行的变更。"
             choice = self.choose(description + "\n只配置所列服务，不升级系统镜像。请逐项核对。", options)
             check(choice, "已取消本次设置。")
             if choice in ("setup", "revoke"):
+                check(self.layouts() == layouts and (choice != "setup" or self.candidate(self.identity["manifest"])))
                 self.admin(choice)
                 if choice == "revoke":
                     check(self.api["system_inventory"]() is None, "管理服务仍在响应，请重新核对。")

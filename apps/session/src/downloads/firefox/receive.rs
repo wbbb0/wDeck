@@ -61,14 +61,14 @@ impl Request {
 
 pub(crate) struct Inbox {
     pub connections: Receiver<Event>,
-    _server: Option<Server>,
+    server: Option<Server>,
 }
 
 impl Default for Inbox {
     fn default() -> Self {
         Self {
             connections: never(),
-            _server: None,
+            server: None,
         }
     }
 }
@@ -118,6 +118,22 @@ fn socket_handle(path: &Path) -> Result<File> {
 }
 
 impl Inbox {
+    pub(super) fn listening(&self) -> bool {
+        self.server
+            .as_ref()
+            .and_then(|server| server.worker.as_ref())
+            .is_some_and(|worker| !worker.is_finished())
+    }
+
+    #[cfg(test)]
+    pub(super) fn interrupt(&self) {
+        let server = self.server.as_ref().unwrap();
+        assert_eq!(
+            unsafe { libc::shutdown(server.listener.as_raw_fd(), libc::SHUT_RDWR) },
+            0
+        );
+    }
+
     pub(crate) fn listen(runtime_dir: &Path) -> Result<Self> {
         let directory = Dir::open(runtime_dir)?;
         directory.check_private()?;
@@ -178,7 +194,7 @@ impl Inbox {
         );
         Ok(Self {
             connections,
-            _server: Some(server),
+            server: Some(server),
         })
     }
 }
@@ -604,7 +620,7 @@ mod tests {
         assert!(Inbox::listen(dir.path()).is_err());
         fs::remove_file(&path)?;
         let replacement = UnixListener::bind(&path)?;
-        let _inherited = inbox._server.as_ref().unwrap()._lock.0.try_clone()?;
+        let _inherited = inbox.server.as_ref().unwrap()._lock.0.try_clone()?;
         drop(inbox);
         assert!(UnixStream::connect(&path).is_ok());
         drop(replacement);

@@ -11,7 +11,10 @@ use crate::{
     Core,
 };
 use anyhow::Result;
-use std::{collections::VecDeque, path::Path};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 pub(crate) mod bridge;
@@ -57,6 +60,7 @@ struct Candidate {
 #[derive(Default)]
 pub(crate) struct State {
     pub inbox: Inbox,
+    listener_dir: Option<PathBuf>,
     service: session::Service,
     candidate: Option<Candidate>,
     seen: VecDeque<Decision>,
@@ -79,16 +83,21 @@ pub(crate) fn now_ns() -> u64 {
     crate::idle::clock_time(libc::CLOCK_BOOTTIME).map_or(u64::MAX, |v| v.as_nanos() as u64)
 }
 impl State {
-    pub(crate) fn new(managed: bool, runtime: &Path) -> Self {
-        let inbox = if managed {
-            runtime.parent().and_then(|p| Inbox::listen(p).ok())
-        } else {
-            None
-        };
+    fn new(managed: bool, runtime: &Path) -> Self {
+        let listener_dir = runtime
+            .parent()
+            .filter(|_| managed && !crate::enabled("WDECK_TRIAL"));
         Self {
-            inbox: inbox.unwrap_or_default(),
+            inbox: listener_dir
+                .and_then(|p| Inbox::listen(p).ok())
+                .unwrap_or_default(),
+            listener_dir: listener_dir.map(Path::to_owned),
             ..Default::default()
         }
+    }
+    fn listener_lost(&mut self) {
+        self.inbox = Inbox::default();
+        self.service.stop();
     }
     fn matches(&self, id: Uuid) -> bool {
         self.candidate
@@ -98,14 +107,7 @@ impl State {
 }
 
 impl Core {
-    pub(crate) fn browser_request(
-        &mut self,
-        request: Result<Request, crossbeam_channel::RecvError>,
-    ) -> Result<()> {
-        let Ok(request) = request else {
-            self.browser_downloads.inbox = Inbox::default();
-            return Ok(());
-        };
+    fn browser_request(&mut self, request: Request) -> Result<()> {
         let accepted = request.is_live()
             && self.receive_browser_link(request.id, request.created, &request.url);
         request.reply(accepted);

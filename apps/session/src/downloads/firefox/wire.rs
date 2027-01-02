@@ -241,7 +241,7 @@ impl Core {
         event: std::result::Result<Event, crossbeam_channel::RecvError>,
     ) -> Result<()> {
         match event {
-            Ok(Event::Offer(request)) => return self.browser_request(Ok(request)),
+            Ok(Event::Offer(request)) => return self.browser_request(request),
             Ok(Event::Connected { peer, hello }) => {
                 if self
                     .browser_downloads
@@ -258,10 +258,7 @@ impl Core {
                     self.browser_downloads.service.detach(id);
                 }
             }
-            Err(_) => {
-                self.browser_downloads.inbox.connections = crossbeam_channel::never();
-                self.browser_downloads.service.stop();
-            }
+            Err(_) => self.browser_downloads.listener_lost(),
         }
         Ok(())
     }

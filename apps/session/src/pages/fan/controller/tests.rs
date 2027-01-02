@@ -60,6 +60,22 @@ fn fixture() -> Controller {
     }
 }
 
+#[test]
+fn service_summary_is_passive_and_independent_of_the_saved_curve() {
+    assert_eq!(Controller::default().service_status(), None);
+    let mut fan = fixture();
+    fan.compatibility = Compatibility::Rejected;
+    assert_eq!(fan.service_status(), Some("可用"));
+    fan.disconnect(false);
+    fan.failure = Some(Failure::Unavailable);
+    assert_eq!(fan.service_status(), Some("暂时无法确认"));
+    assert!(fan.waiting.is_none() && !fan.hello);
+    fan.failure = Some(Failure::Incompatible);
+    assert_eq!(fan.service_status(), Some("需要更新"));
+    fan.hello = true;
+    assert_eq!(fan.service_status(), Some("正在连接"));
+}
+
 fn hot_fixture(pocket: bool) -> Controller {
     let mut fan = fixture();
     let caps = fan.caps.as_mut().unwrap();

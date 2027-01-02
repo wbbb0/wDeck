@@ -43,7 +43,7 @@ pub(super) fn installed() -> bool {
 
 fn request(local: &Local, action: &Action, route: &Route) -> Result<(&'static str, Value), String> {
     if !local.helper {
-        return Err("未安装系统更新助手".into());
+        return Err("未安装 Armada 系统更新服务".into());
     }
     if local.pending.is_some() || local.rollback {
         return Err("请先重启以应用待生效的系统版本".into());
@@ -134,11 +134,11 @@ fn receipt(raw: &[u8]) -> Result<String, String> {
 /// deployment, selected target, power and storage before starting work.
 pub fn submit(local: &Local, action: &Action, route: &Route) -> Result<String, String> {
     if command::ally_platform() {
-        return Err("Armada 系统更新助手不适用于当前平台".into());
+        return Err("Armada 系统更新服务不适用于当前平台".into());
     }
     let (operation, data) = request(local, action, route)?;
     if !installed() {
-        return Err("系统更新助手不可用".into());
+        return Err("Armada 系统更新服务不可用".into());
     }
     let cmd = command::command("pkexec", &["--disable-internal-agent", HELPER, operation]);
     let raw =

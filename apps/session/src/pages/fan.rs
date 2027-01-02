@@ -207,7 +207,7 @@ impl Editor {
                     } else {
                         format!("低温维持 {}%", y.max(caps.minimum()))
                     })
-                    .unavailable_if(!caps.stop, "请更新电源助手"),
+                    .unavailable_if(!caps.stop, "请更新电源与散热服务"),
                 Field::new("gap", "滞回区间")
                     .range(0, gap_max.max(1).into(), 1, c.h.into())
                     .range_format(RangeFormat::Celsius)
@@ -216,12 +216,12 @@ impl Editor {
                     .unavailable_if(!c.stop, "低温停转已关闭"),
                 Field::new("boost", "起转增压")
                     .toggle(c.boost.enabled)
-                    .unavailable_if(!caps.boost, "请更新电源助手"),
+                    .unavailable_if(!caps.boost, "请更新电源与散热服务"),
                 Field::new("strength", "增压强度")
                     .range(20, 100, 5, c.boost.strength.into())
                     .range_format(RangeFormat::Percent)
                     .deferred()
-                    .unavailable_if(!caps.boost, "请更新电源助手")
+                    .unavailable_if(!caps.boost, "请更新电源与散热服务")
                     .unavailable_if(!c.boost.enabled, "起转增压已关闭"),
                 Field::new("duration", "增压时长")
                     .range(
@@ -236,7 +236,7 @@ impl Editor {
                     )
                     .range_format(RangeFormat::Seconds)
                     .deferred()
-                    .unavailable_if(!caps.boost, "请更新电源助手")
+                    .unavailable_if(!caps.boost, "请更新电源与散热服务")
                     .unavailable_if(!c.boost.enabled, "起转增压已关闭"),
                 Field::new("up", "升速响应").choice(response, c.up.into()),
                 Field::new("down", "降速响应").choice(response, c.down.into()),
@@ -272,7 +272,7 @@ impl Editor {
         } else if fan.incompatible() {
             page.note = "配置不兼容，已使用安全默认值".into();
         } else if !caps.hot {
-            page.note = "当前助手使用旧版高温保护，更新后可调节 95°C 末点".into();
+            page.note = "当前服务使用旧版高温保护，更新后可调节 95°C 末点".into();
         }
         let tabs = Profile::ALL
             .iter()

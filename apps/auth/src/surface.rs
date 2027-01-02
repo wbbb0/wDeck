@@ -83,9 +83,9 @@ impl Surface {
             Change::Disable => "停用",
         };
         let target = match components {
-            Components::Power => "电源与风扇助手",
-            Components::Armada => "Armada 更新助手",
-            Components::Both => "电源与风扇助手、Armada 更新助手",
+            Components::Power => "电源与散热服务",
+            Components::Armada => "Armada 系统更新服务",
+            Components::Both => "电源与散热服务、Armada 系统更新服务",
         };
         window.set_purpose(format!("{verb}{target}").into());
         let layout = Layout::single_line();

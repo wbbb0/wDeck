@@ -218,23 +218,32 @@ pub(crate) struct Controller {
 }
 
 impl Controller {
+    // Observe the existing lease. A refresh must not start an audition or
+    // reapply a saved curve, and a failed connection cannot prove absence.
+    fn service_labels(&self) -> (&'static str, &'static str) {
+        if self.connected() {
+            ("可用", "")
+        } else if self.hello || self.waiting.is_some() || self.retry.is_some() {
+            ("正在连接", "正在连接电源与散热服务")
+        } else {
+            match self.failure {
+                Some(Failure::Incompatible) => ("需要更新", "请更新电源与散热服务"),
+                Some(Failure::Unsupported) => ("当前设备不支持", "当前设备不支持风扇控制"),
+                _ => ("暂时无法确认", "电源与散热服务暂时不可用"),
+            }
+        }
+    }
+
+    pub(in crate::pages) fn service_status(&self) -> Option<&'static str> {
+        self.enabled.then(|| self.service_labels().0)
+    }
+
     pub(in crate::pages) fn entry(&self) -> Option<Field> {
         self.enabled.then(|| {
             Field::new("fan.curve", "风扇曲线")
                 .child()
                 .glyph("power")
-                .unavailable_if(
-                    !self.connected(),
-                    if self.hello || self.waiting.is_some() || self.retry.is_some() {
-                        "正在连接电源助手"
-                    } else {
-                        match self.failure {
-                            Some(Failure::Unsupported) => "当前设备不支持风扇控制",
-                            Some(Failure::Incompatible) => "请更新电源助手",
-                            _ => "电源助手暂时不可用",
-                        }
-                    },
-                )
+                .unavailable_if(!self.connected(), self.service_labels().1)
         })
     }
 
@@ -559,7 +568,7 @@ impl Controller {
                 .curve(editor.profile)
                 .is_some_and(|v| v != editor.drafts[editor.profile])
             {
-                "已保存，部分设置需更新电源助手".into()
+                "已保存，部分设置需更新电源与散热服务".into()
             } else if s.profile != Some(editor.profile) {
                 format!("已保存，切到{}时生效", profile_label(editor.profile))
             } else if self.applied() {
@@ -661,6 +670,14 @@ impl Core {
     }
 
     fn render_fan_transition(&mut self) -> Result<()> {
+        if matches!(
+            self.pages.view_ref(UPDATES),
+            Some(View::Updates(
+                updater::Screen::Components | updater::Screen::Hub
+            ))
+        ) {
+            self.render_page(UPDATES)?;
+        }
         if self.pages.settings_back.is_none()
             && self.pages.permits.contains_key(&SETTINGS)
             && matches!(

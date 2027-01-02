@@ -16,7 +16,7 @@ pub(super) fn service(u: &updater::Center) -> Field {
     match service.registration {
         Registration::Enabled => field.note("已登记"),
         Registration::Absent => field.note("未登记"),
-        Registration::Conflict => field.note("已登记的文件被修改"),
+        Registration::Conflict => field.note("无法核实文件与登记状态"),
         Registration::Missing => field.note("缺少已登记的文件"),
         Registration::Recovering => field.note("正在恢复登记"),
         Registration::Unknown if service.health != Health::Unknown => {

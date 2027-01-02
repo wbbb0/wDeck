@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -IBS
 """Fixed Armada actions. Installed separately by an administrator; no user imports."""
+import ctypes
 import fcntl
 import ipaddress
 import json
@@ -376,7 +377,14 @@ def publish(name, data, mode=0o600, *, exclusive=False, base=None):
             temp.flush()
             os.fchmod(temp.fileno(), mode)
             if exclusive:
-                os.link(path, base / name)
+                # RENAME_NOREPLACE publishes exactly one name, even when
+                # interrupted before cleanup. Readers require st_nlink == 1.
+                rename = ctypes.CDLL(None, use_errno=True).renameat2
+                rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                                   ctypes.c_char_p, ctypes.c_uint)
+                if rename(-100, os.fsencode(path), -100, os.fsencode(base / name), 1):
+                    error = ctypes.get_errno()
+                    raise OSError(error, os.strerror(error))
             else:
                 path.replace(base / name)
         finally:

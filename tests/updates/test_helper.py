@@ -499,6 +499,19 @@ class Service(Isolated):
         self.assertFalse((self.root / "request").exists())
         return helper.result_path(INSTALL)
 
+    def test_exclusive_receipt_is_single_link_even_without_final_cleanup(self):
+        item = dict(INSTALL, action="install")
+        result = helper.result_path(item)
+        # Simulate process death immediately after publication. A second link
+        # to a temporary name would make the durable receipt unreadable.
+        with patch.object(Path, "unlink"):
+            helper.report(item, "done")
+        self.assertEqual(result.stat().st_nlink, 1)
+        original = result.read_bytes()
+        with self.assertRaises(FileExistsError):
+            helper.report(item, "failed")
+        self.assertEqual(result.read_bytes(), original)
+
     def test_stop_post_recovers_interrupted_snapshot_write(self):
         self.interrupt_snapshot()
         helper.finish()

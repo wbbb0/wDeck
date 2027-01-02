@@ -360,7 +360,7 @@ fn armada_projections(core: &mut Core, fixtures: &mut serde_json::Value) -> Resu
             R::Conflict,
             H::Incomplete,
             "组件不完整",
-            "已登记的文件被修改",
+            "无法核实文件与登记状态",
         ),
         (R::Recovering, H::Unknown, "暂时无法确认", "正在恢复登记"),
         (R::Enabled, H::Unsupported, "系统依赖不满足", "已登记"),

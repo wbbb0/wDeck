@@ -265,6 +265,8 @@ pub(crate) struct Engine {
     double: bool,
     home: Option<HomePress>,
     observe: Option<Observation>,
+    direction_recording: bool,
+    recording_center: bool,
     latest_observation: u64,
     waiting_neutral: bool,
     bottom: BottomGate,
@@ -307,6 +309,8 @@ impl Default for Engine {
             double: true,
             home: None,
             observe: None,
+            direction_recording: false,
+            recording_center: false,
             latest_observation: 0,
             waiting_neutral: false,
             bottom: BottomGate::default(),
@@ -592,6 +596,7 @@ impl Engine {
     }
 
     fn start_keyboard_capture(&mut self, token: u64) {
+        self.cancel_direction_recording();
         self.observe = None;
         self.keyboard_pending_until = None;
         self.invalidate_directions(false);
@@ -727,6 +732,7 @@ impl Engine {
     }
 
     pub fn close_gate(&mut self) {
+        self.cancel_direction_recording();
         self.invalidate_directions(false);
         self.cancel_contacts(|_, _| true);
         self.observe = None;
@@ -859,6 +865,10 @@ impl Engine {
                 generation,
                 observation,
             } if generation == self.generation => self.start_observation(observation),
+            InputCommand::StartDirectionRecording {
+                generation,
+                observation,
+            } if generation == self.generation => self.start_direction_recording(observation),
             InputCommand::StopObservation(observation) => self.stop_observation(observation),
             InputCommand::ObserveDevice(device) if self.latest_observation == 0 => {
                 self.change_observation(device.map(|device| Observation {
@@ -874,6 +884,7 @@ impl Engine {
             InputCommand::SetMainAwake(awake) => {
                 self.main_awake = awake;
                 if !awake {
+                    self.cancel_direction_recording();
                     self.invalidate_directions(false);
                     self.cancel_contacts(|_, _| true);
                     self.bottom.invalidate();
@@ -1158,6 +1169,7 @@ impl Engine {
                         .find(|(_, device)| device.controller == controller)
                     {
                         if self.observing(peer) {
+                            self.cancel_direction_recording();
                             self.observe = None;
                         }
                         self.stop_controller(peer);
@@ -1237,6 +1249,7 @@ impl Engine {
                 self.clear_keyboard_capture(true);
                 self.stop_controller(device);
                 if self.observing(device) {
+                    self.cancel_direction_recording();
                     self.observe = None;
                 }
                 self.devices.remove(&device);
@@ -1517,6 +1530,9 @@ impl Engine {
         {
             self.motion
                 .discard(|source, kind| source == id && kind == RelativeSource::Dpad);
+        }
+        if observing && pressed && button.reserved() {
+            self.cancel_direction_recording();
         }
         if observing {
             self.observe_sample(id, DeviceSample::Button { button, pressed });

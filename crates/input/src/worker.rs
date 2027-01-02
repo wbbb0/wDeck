@@ -865,6 +865,7 @@ fn handle(
                 other,
                 InputCommand::SetMainAwake(_)
                     | InputCommand::StartObservation { .. }
+                    | InputCommand::StartDirectionRecording { .. }
                     | InputCommand::StopObservation(_)
             ) {
                 backend.retire_reports();
@@ -1061,7 +1062,7 @@ pub(crate) fn drain(
                     | InputEvent::MappedSystem { .. }
                     | InputEvent::DirectionComplete { .. }
                     | InputEvent::DirectionProgress { visible: true, .. }
-            )
+            ) || matches!(event, InputEvent::Observed { observation, .. } if engine.recording_observation(*observation))
         })
     {
         result = backend.verify_focus();
@@ -1213,6 +1214,43 @@ fn retire_output(
 #[cfg(test)]
 mod fault_tests {
     use super::*;
+
+    #[test]
+    fn direction_recording_verifies_focus_before_delivering_a_sample() {
+        let now = Instant::now();
+        let mut engine =
+            crate::tests::gestures::handheld(now, Target::Ui { window: 3 }, Preset::desktop());
+        let observation = Observation {
+            device: 1,
+            generation: 1,
+        };
+        engine.configure(
+            InputCommand::StartDirectionRecording {
+                generation: engine.generation,
+                observation,
+            },
+            now,
+        );
+        engine.physical(
+            PhysicalEvent::Button {
+                device: 1,
+                button: Button::Up,
+                pressed: true,
+            },
+            now,
+        );
+        let mut backend = FailingOutput {
+            reject_verify: true,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let error = drain(&mut engine, &mut backend, &tx).unwrap_err();
+        assert!(rx.try_iter().next().is_none());
+        fault(&mut engine, &mut backend, &tx, error);
+        assert!(rx
+            .try_iter()
+            .any(|e| e == InputEvent::ObservationLost(observation)));
+    }
 
     #[test]
     fn direction_keyboard_terminal_precedes_hide_and_retirement_after_delayed_cleanup() {

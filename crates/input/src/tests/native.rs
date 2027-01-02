@@ -413,31 +413,236 @@ fn check_directions(
     }
 }
 
+fn check_recording(
+    w: &InputWorker,
+    xb: &mut VirtualDevice,
+    kb: &mut VirtualDevice,
+    pad: &Gamepad,
+    device: u64,
+    x: &impl Connection,
+) {
+    let monitor = RawDevice::open(pad.node()).unwrap();
+    let mut table = InputRoutes::new(1);
+    table
+        .set(
+            InputOwner {
+                layer: InputLayer::Foreground,
+                instance: 1,
+            },
+            &[InputRule::receive(InputMask::ALL)],
+        )
+        .unwrap();
+    let barrier = |revision| {
+        let mut table = table.clone();
+        table.revision = revision;
+        w.send(Cmd::SetRoutes {
+            generation: 11,
+            routes: Box::new(table),
+        })
+        .unwrap();
+        expect(w, |e| {
+            *e == InputEvent::RoutesReady {
+                generation: 11,
+                revision,
+            }
+        });
+    };
+    barrier(1);
+    let observation = Observation {
+        device,
+        generation: 1,
+    };
+    w.send(Cmd::StartDirectionRecording {
+        generation: 11,
+        observation,
+    })
+    .unwrap();
+    barrier(2);
+    let sample = |button| {
+        expect(w, |e| {
+            assert!(
+                !matches!(
+                    e,
+                    InputEvent::Navigate { .. }
+                        | InputEvent::Routed { .. }
+                        | InputEvent::System { .. }
+                        | InputEvent::MappedSystem { .. }
+                ),
+                "recording leaked navigation or action: {e:?}"
+            );
+            let expected = InputEvent::Observed {
+                observation,
+                sample: DeviceSample::Button {
+                    button,
+                    pressed: true,
+                },
+            };
+            if matches!(e, InputEvent::Observed { .. }) {
+                assert_eq!(*e, expected);
+            }
+            *e == expected
+        })
+    };
+    // Same-report diagonal is not two steps. Its center release lets the next
+    // full report start the sequence. Real axes and the paired Fn stay silent.
+    xb.emit(&[E::new(3, 16, 1), E::new(3, 17, -1)]).unwrap();
+    xb.emit(&[E::new(3, 16, 0), E::new(3, 17, 0)]).unwrap();
+    kb.emit(&[E::new(1, 185, 1), E::new(1, 185, 0)]).unwrap();
+    xb.emit(&[E::new(3, 0, 6000)]).unwrap();
+    xb.emit(&[E::new(3, 0, 0)]).unwrap();
+    xb.emit(&[E::new(3, 17, -1)]).unwrap();
+    sample(Button::Up);
+    xb.emit(&[E::new(3, 16, 1)]).unwrap();
+    sample(Button::Right);
+    xb.emit(&[E::new(3, 17, 0), E::new(3, 16, 0)]).unwrap();
+    for _ in 0..2 {
+        xb.emit(&[E::new(3, 17, -1)]).unwrap();
+        xb.emit(&[E::new(3, 17, 0)]).unwrap();
+        sample(Button::Up);
+    }
+    xb.emit(&[E::new(1, 305, 1), E::new(1, 305, 0)]).unwrap();
+    sample(Button::East);
+    xb.emit(&[E::new(1, 304, 1)]).unwrap();
+    sample(Button::South);
+    w.send(Cmd::StopObservation(observation)).unwrap();
+    barrier(3);
+    xb.emit(&[E::new(1, 304, 0)]).unwrap();
+    barrier(4);
+    assert!(!w.events.try_iter().any(|e| matches!(
+        e,
+        InputEvent::Navigate { .. } | InputEvent::Routed { .. } | InputEvent::Observed { .. }
+    )));
+    xb.emit(&[E::new(1, 304, 1)]).unwrap();
+    expect(w, |e| {
+        assert!(
+            !matches!(
+                e,
+                InputEvent::Routed {
+                    phase: InputPhase::Release,
+                    ..
+                }
+            ),
+            "held recording button leaked a release: {e:?}"
+        );
+        matches!(
+            e,
+            InputEvent::Routed {
+                action: RoutedAction::Navigation(Navigation::Confirm),
+                phase: InputPhase::Press,
+                ..
+            }
+        )
+    });
+    xb.emit(&[E::new(1, 304, 0)]).unwrap();
+    expect(w, |e| {
+        matches!(
+            e,
+            InputEvent::Routed {
+                action: RoutedAction::Navigation(Navigation::Confirm),
+                phase: InputPhase::Release,
+                ..
+            }
+        )
+    });
+    expect_quiet(&monitor);
+
+    let second = Observation {
+        generation: 2,
+        ..observation
+    };
+    w.send(Cmd::StartDirectionRecording {
+        generation: 11,
+        observation: second,
+    })
+    .unwrap();
+    barrier(5);
+    x.grab_server().unwrap().check().unwrap();
+    // Axis samples are intentionally filtered during recording. Force the
+    // worker into a real focus query rather than racing a fast idle consumer.
+    let mut blocked = table.clone();
+    blocked.revision = 6;
+    w.send(Cmd::SetRoutes {
+        generation: 11,
+        routes: Box::new(blocked),
+    })
+    .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    for value in 1..=1024 {
+        xb.emit(&[E::new(3, 0, value)]).unwrap();
+    }
+    xb.emit(&[E::new(3, 17, -1)]).unwrap();
+    x.ungrab_server().unwrap().check().unwrap();
+    expect(w, |e| {
+        assert!(
+            !matches!(
+                e,
+                InputEvent::Observed { .. }
+                    | InputEvent::Navigate { .. }
+                    | InputEvent::Routed { .. }
+            ),
+            "lost report manufactured recording input: {e:?}"
+        );
+        *e == InputEvent::ObservationLost(second)
+    });
+    let third = Observation {
+        generation: 3,
+        ..observation
+    };
+    w.send(Cmd::StartDirectionRecording {
+        generation: 11,
+        observation: third,
+    })
+    .unwrap();
+    barrier(7);
+    xb.emit(&[E::new(3, 0, 0), E::new(3, 17, 0)]).unwrap();
+    barrier(8);
+    xb.emit(&[E::new(3, 17, 1)]).unwrap();
+    expect(w, |e| {
+        *e == InputEvent::Observed {
+            observation: third,
+            sample: DeviceSample::Button {
+                button: Button::Down,
+                pressed: true,
+            },
+        }
+    });
+    w.send(Cmd::StopObservation(third)).unwrap();
+    barrier(9);
+    xb.emit(&[E::new(3, 17, 0)]).unwrap();
+    expect_quiet(&monitor);
+}
+
 #[test]
 #[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
 fn kernel_xbox_handoffs() {
-    xbox_handoffs(false, false, false);
+    xbox_handoffs(false, false, false, false);
 }
 
 #[test]
 #[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
 fn kernel_xbox_mapped_handoffs() {
-    xbox_handoffs(true, false, false);
+    xbox_handoffs(true, false, false, false);
 }
 
 #[test]
 #[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
 fn kernel_xbox_seat_reissue() {
-    xbox_handoffs(true, true, false);
+    xbox_handoffs(true, true, false, false);
 }
 
 #[test]
 #[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
 fn kernel_xbox_direction_instructions() {
-    xbox_handoffs(false, false, true);
+    xbox_handoffs(false, false, true, false);
 }
 
-fn xbox_handoffs(custom: bool, seat: bool, directions: bool) {
+#[test]
+#[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
+fn kernel_direction_recording() {
+    xbox_handoffs(false, false, false, true);
+}
+
+fn xbox_handoffs(custom: bool, seat: bool, directions: bool, recording: bool) {
     if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
         return;
     }
@@ -750,6 +955,25 @@ fn xbox_handoffs(custom: bool, seat: bool, directions: bool) {
         }
         if directions {
             check_directions(&w, &mut xb, &mut kb, &p[i], &x);
+            send(Cmd::Shutdown);
+            w.thread.join().unwrap();
+            return;
+        }
+        if recording {
+            send(Cmd::BeginFocus {
+                generation: 11,
+                seat_sequence: seat_sequence.get(),
+            });
+            expect(&w, |e| *e == InputEvent::Stopped { generation: 11 });
+            send(Cmd::ConfirmFocus {
+                generation: 11,
+                seat_sequence: seat_sequence.get(),
+                target: Target::Ui { window: windows[i] },
+                preset: Preset::desktop(),
+                keyboard_capture: None,
+            });
+            expect(&w, |e| *e == InputEvent::FocusReady { generation: 11 });
+            check_recording(&w, &mut xb, &mut kb, &p[i], original_xbox, &x);
             send(Cmd::Shutdown);
             w.thread.join().unwrap();
             return;

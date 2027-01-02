@@ -326,6 +326,7 @@ impl Engine {
             }
         }
         if !self.owns_pad() || old.axes[0] != next.axes[0] {
+            self.cancel_direction_recording();
             self.change_observation(None);
         }
         if let Some(id) = self.gamepad {
@@ -430,22 +431,64 @@ impl Engine {
     }
 
     pub(super) fn start_observation(&mut self, observation: Observation) {
+        self.start_sampling(observation, false);
+    }
+
+    pub(super) fn start_direction_recording(&mut self, observation: Observation) {
+        self.start_sampling(observation, true);
+    }
+
+    fn start_sampling(&mut self, observation: Observation, directions: bool) {
         if observation.generation <= self.latest_observation {
             return;
         }
         self.latest_observation = observation.generation;
+        self.cancel_direction_recording();
         if self.pending
             || !self.main_awake
             || !matches!(self.target, Target::Ui { .. })
             || self.keyboard_captured()
             || !self.owns_pad()
             || !self.devices.contains_key(&observation.device)
+            || directions && !self.recording_source(observation.device)
         {
             self.change_observation(None);
             self.event(InputEvent::ObservationLost(observation));
             return;
         }
         self.change_observation(Some(observation));
+        self.direction_recording = directions;
+    }
+
+    fn recording_source(&self, id: u64) -> bool {
+        self.devices.get(&id).is_some_and(|device| {
+            device.controller == Controller::InputPlumber
+                && !device.keyboard
+                && [
+                    Button::Up,
+                    Button::Right,
+                    Button::Down,
+                    Button::Left,
+                    Button::South,
+                    Button::East,
+                ]
+                .into_iter()
+                .all(|button| device.available.contains(button))
+        }) && self
+            .devices
+            .values()
+            .any(|device| device.controller == Controller::InputPlumber && device.keyboard)
+    }
+
+    pub(super) fn cancel_direction_recording(&mut self) {
+        if let Some(observation) = self.observe.filter(|_| self.direction_recording) {
+            self.change_observation(None);
+            self.event(InputEvent::ObservationLost(observation));
+        }
+    }
+
+    pub(crate) fn recording_observation(&self, observation: Observation) -> bool {
+        self.direction_recording && self.observe == Some(observation)
     }
 
     pub(super) fn stop_observation(&mut self, observation: Observation) {
@@ -456,6 +499,13 @@ impl Engine {
     }
 
     pub(super) fn change_observation(&mut self, observation: Option<Observation>) {
+        if self.direction_recording {
+            self.effects.retain(|effect| !matches!(effect,
+                Effect::Event(InputEvent::Observed { observation, .. }) if Some(*observation) == self.observe
+            ));
+        }
+        self.direction_recording = false;
+        self.recording_center = false;
         if observation.is_some() {
             self.invalidate_directions(false);
         }
@@ -493,6 +543,26 @@ impl Engine {
         }
         if observation.device != device {
             return;
+        }
+        if self.direction_recording {
+            let DeviceSample::Button { button, pressed } = sample else {
+                return;
+            };
+            if button.dpad_index().is_some() {
+                if self.directions.frame_directions.count_ones() > 1 {
+                    self.recording_center = true;
+                    return;
+                }
+                if self.recording_center {
+                    self.recording_center = !self.direction_centered(device);
+                    return;
+                }
+            } else if !matches!(button, Button::South | Button::East) {
+                return;
+            }
+            if !pressed {
+                return;
+            }
         }
         if observation.generation != 0 {
             self.event(InputEvent::Observed {

@@ -89,7 +89,7 @@ impl Engine {
         Some((pad, owner))
     }
 
-    fn direction_centered(&self, pad: u64) -> bool {
+    pub(super) fn direction_centered(&self, pad: u64) -> bool {
         self.devices.get(&pad).is_some_and(|device| {
             [Button::Up, Button::Right, Button::Down, Button::Left]
                 .into_iter()

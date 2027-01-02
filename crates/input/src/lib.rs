@@ -242,6 +242,12 @@ pub enum InputCommand {
         generation: u64,
         observation: Observation,
     },
+    /// Observe only de-ambiguated direction/A/B press edges on the verified
+    /// paired Xbox node, without routing that controller to the background.
+    StartDirectionRecording {
+        generation: u64,
+        observation: Observation,
+    },
     StopObservation(Observation),
     /// Session already validated the keyboard/editor token under this snapshot.
     RoutedKey {

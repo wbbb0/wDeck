@@ -260,7 +260,6 @@ impl Core {
                     Field::new("layouts", "按键布局管理")
                         .glyph("gamepad")
                         .section("手柄"),
-                    Field::new("sensitivity", "摇杆鼠标速度").glyph("gamepad"),
                     Field::new("double", "双击 Home 返回上一应用").toggle(self.control.double_home),
                 ];
                 keyboard_fields(
@@ -926,9 +925,6 @@ impl Core {
             (View::SaveSync, _) if r == SETTINGS => return self.save_settings_field(key, value),
             (View::System(_), "idle") => {
                 return self.push(r, View::Idle);
-            }
-            (View::System(_), "sensitivity") => {
-                return self.open_management(ManagementKind::Layouts, None, Some(View::Sensitivity))
             }
             (View::System(_), "layouts") => return self.open_layout(None),
             (View::Idle, _) => return self.idle_field(r, key, &value),

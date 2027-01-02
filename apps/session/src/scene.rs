@@ -455,6 +455,18 @@ impl focus::OutputPreparation {
     }
 }
 
+impl Core {
+    pub(crate) fn ui_layout(&self) -> wdeck_layouts::Result<RuntimeLayout> {
+        let mut layout = self.layouts.home_runtime(&self.db)?;
+        // Check the physical key before discarding non-UI assignments.
+        if layout.preset.direction_conflict() {
+            layout.directions.clear();
+        }
+        layout.preset = layout.preset.into_ui_shortcuts();
+        Ok(layout)
+    }
+}
+
 impl Controls {
     /// Xbox output requires an installation with its own virtual gamepad.
     /// The session override never changes the input of a built-in client.
@@ -1364,11 +1376,7 @@ impl Core {
                     let id = self.tasks.install(&w.task);
                     let manual = self.control.manual_layout(w.role, id);
                     let resolved = if w.role.is_some() {
-                        wdeck_layouts::system_shortcuts(&self.db).map(|preset| RuntimeLayout {
-                            source: LayoutSource::Fallback,
-                            preset,
-                            directions: wdeck_layouts::default_directions(),
-                        })
+                        self.ui_layout()
                     } else {
                         self.layouts.runtime(&self.db, id, manual)
                     };

@@ -25,7 +25,8 @@ fn sidebar_actor_retires_observation_before_focus_handoff_without_losing_the_dra
         core.field(host, revision, key, value.into())
     };
     let device = "layout.device.22";
-    core.open(Role::Home, Route::Layouts)?;
+    let id = super::disk_tests::publish(&mut core)?.id();
+    core.open_layout(Some(id.clone()))?;
     let task = present_actor(&mut core, host)?;
     assert_eq!(core.pages.management_task(host), Some(task.as_str()));
     let base = core.focus.active().context("committed Layouts target")?;
@@ -50,7 +51,7 @@ fn sidebar_actor_retires_observation_before_focus_handoff_without_losing_the_dra
     assert_eq!(core.pages.permits[&host].wire.id, "layout.devices");
     core.field(host, stale, "layout.cal.neutral", String::new())?;
     core.map()?;
-    assert_eq!(core.pages.view(host), Some(View::Layout(None)));
+    assert_eq!(core.pages.view(host), Some(View::Layout(Some(id.clone()))));
     core.go(&task)?;
     assert_eq!(present_actor(&mut core, host)?, task);
     assert_eq!(core.pages.permits[&host].wire.id, "layout.devices");
@@ -87,15 +88,17 @@ fn sidebar_actor_retires_observation_before_focus_handoff_without_losing_the_dra
         .is_none());
     assert!(core.layouts.retained_page(None, true).is_none());
     assert_eq!(editor.id, "layout.editor");
-    core.open_management(ManagementKind::Layouts, None, Some(View::Sensitivity))?;
-    assert_eq!(present_actor(&mut core, host)?, task);
-    assert_eq!(core.pages.permits[&host].wire.id, "layout.speed");
     core.open_layout(None)?;
+    assert_eq!(present_actor(&mut core, host)?, task);
+    assert_eq!(core.pages.permits[&host].wire.id, "layout.library");
+    core.open_layout(Some(id.clone()))?;
     assert_eq!(present_actor(&mut core, host)?, task);
     assert_eq!(core.pages.permits[&host].wire.fields, editor.fields);
     press(&mut core, "layout.save", "")?;
     assert_eq!(
-        core.layouts.preset(&core.db, None)?.binding(Button::South),
+        core.layouts
+            .preset(&core.db, Some(&id))?
+            .binding(Button::South),
         wdeck_input::Binding::Key {
             key: wdeck_input::Key::Tab
         }
@@ -129,7 +132,7 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     let task = present_actor(&mut core, role)?;
     assert_eq!(core.pages.management_task(role), Some(task.as_str()));
     let global = core.pages.permits[&role].wire.revision;
-    core.field(role, global, "layout.temporary_edit", String::new())?;
+    core.field(role, global, "layout.preset.desktop", String::new())?;
     let draft = core.pages.permits[&role].wire.clone();
     assert_eq!(draft.id, "layout.editor");
     core.go("home")?;
@@ -238,7 +241,7 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     assert!(core.pages.management_task(role).is_none());
     core.open(Role::Home, Route::Layouts)?;
     assert_ne!(present_actor(&mut core, role)?, task);
-    assert_eq!(core.pages.permits[&role].wire.id, "layout.main");
+    assert_eq!(core.pages.permits[&role].wire.id, "layout.library");
     Ok(())
 }
 

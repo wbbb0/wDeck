@@ -248,7 +248,6 @@ pub(super) enum View {
     Saves(String),
     LaunchSync(uuid::Uuid),
     Layout(Option<String>),
-    Sensitivity,
     LaunchLayout {
         install: uuid::Uuid,
         intent: uuid::Uuid,
@@ -1119,7 +1118,7 @@ impl Core {
             return self.open_layout(owner);
         }
         ensure!(
-            !matches!(view, View::LaunchLayout { .. } | View::Sensitivity),
+            !matches!(view, View::LaunchLayout { .. }),
             "layout host required"
         );
         if role == SETTINGS {
@@ -1271,7 +1270,7 @@ impl Core {
             Some(View::Updates(updater::Screen::Hub)) if role == UPDATES => self.pop_back(role),
             Some(View::Proxy) if self.pages.proxy.back() => self.resume_proxy(),
             Some(View::SaveSync) if self.save_picker_back() => self.render_page(role),
-            Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. }) => {
+            Some(View::Layout(_) | View::LaunchLayout { .. }) => {
                 ensure!(role == LAYOUTS, "layout host required");
                 if self
                     .pages
@@ -1569,7 +1568,7 @@ impl Core {
                         .fields([Field::new("back", "返回").cancel()])
                 }
             }
-            View::Layout(_) | View::LaunchLayout { .. } | View::Sensitivity => {
+            View::Layout(_) | View::LaunchLayout { .. } => {
                 ensure!(r == LAYOUTS, "layout host required");
                 return self.repaint_layout(view);
             }
@@ -2143,7 +2142,7 @@ impl Core {
                 let out = result?;
                 self.import_reply(id, key, out)
             }
-            View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. } => {
+            View::Layout(_) | View::LaunchLayout { .. } => {
                 if r != LAYOUTS
                     || !self.focus.confirmed
                     || !self.accepts_page_reply(r, self.focus.epoch)
@@ -2615,12 +2614,12 @@ mod tests {
         let mut layouts = wdeck_layouts::Layouts::default();
         let mut pages = Pages::default();
         let role = LAYOUTS;
-        let view = View::Sensitivity;
+        let view = View::Layout(None);
         pages.stacks.insert(role, vec![view.clone()]);
         let mut wire = pages.grant(
             role,
             view.clone(),
-            layouts.open_sensitivity(&db).unwrap().page.unwrap(),
+            layouts.open(&db, None).unwrap().page.unwrap(),
         );
         let key = "mouse.left";
         let generation = wire.field(key).unwrap().control_generation;
@@ -2635,11 +2634,7 @@ mod tests {
             assert_eq!(wire.field(key).unwrap().control_generation, generation);
             assert!(pages.authorize(role, old, key, value).is_none());
         }
-        let new = pages.grant(
-            role,
-            view,
-            layouts.open_sensitivity(&db).unwrap().page.unwrap(),
-        );
+        let new = pages.grant(role, view, layouts.open(&db, None).unwrap().page.unwrap());
         assert_ne!(new.field(key).unwrap().control_generation, generation);
     }
     #[test]

@@ -191,9 +191,7 @@ fn sidebar_actor_distinguishes_a_suspended_xbox_layout_from_manual_recovery() ->
             core,
             page,
             &[
-                ("layout.library", ""),
                 (&format!("layout.preset.{base}"), ""),
-                ("layout.edit", ""),
                 ("layout.stick.left", ""),
                 ("layout.stick.xbox-target", target),
                 ("layout.back", ""),

@@ -49,7 +49,7 @@ pub(crate) fn pair(
             target: ReceiverTarget::Ui {
                 window: target.window,
             },
-            preset: wdeck_layouts::system_shortcuts(&core.db)?,
+            preset: core.ui_layout()?.preset,
             keyboard_capture: None,
         })
         .unwrap();
@@ -221,11 +221,7 @@ fn frame_actor_directions_complete_without_a_display_and_reject_a_stale_grant() 
     let (worker, physical, _output) = wdeck_input::spawn_simulated_with_keys(SystemKeys::PocketDs)?;
     pair(&mut core, &worker, &physical)?;
     let receive = || worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
-    let mut layout = RuntimeLayout {
-        source: LayoutSource::Fallback,
-        preset: wdeck_layouts::system_shortcuts(&core.db)?,
-        directions: wdeck_layouts::default_directions(),
-    };
+    let mut layout = core.ui_layout()?;
     core.apps.push(wdeck_browse::DesktopApp {
         id: "demo.desktop".into(),
         title: "Demo".into(),

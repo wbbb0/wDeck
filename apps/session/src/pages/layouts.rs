@@ -102,7 +102,7 @@ impl Core {
 
     pub(super) fn layout_target_live(&self, view: &View) -> bool {
         match view {
-            View::Layout(None) | View::Sensitivity => true,
+            View::Layout(None) => true,
             View::Layout(Some(owner)) => {
                 Uuid::try_parse(owner).is_ok_and(|id| self.games.iter().any(|g| g.install.id == id))
             }
@@ -155,7 +155,7 @@ impl Core {
         // Revoke the previous permit before switching the service. A failed
         // open must leave no way to send edits to either installation.
         self.pages.replace_tool_root(LAYOUTS, view.clone())?;
-        if !matches!(view, View::Sensitivity) && self.layouts.needs_application_catalog() {
+        if self.layouts.needs_application_catalog() {
             self.refresh_layout_applications()?;
         }
         let effect = match &view {
@@ -163,7 +163,6 @@ impl Core {
                 self.layouts.open_launch(&self.db, &install.to_string())
             }
             View::Layout(owner) => self.layouts.resume(&self.db, owner.as_deref()),
-            View::Sensitivity => self.layouts.open_sensitivity(&self.db),
             _ => anyhow::bail!("invalid layout page"),
         };
         match effect {
@@ -329,7 +328,9 @@ impl Core {
         if effect.changed {
             self.library();
         }
-        if effect.shortcuts_changed {
+        // Re-entering focus while completing the launch chooser revokes its
+        // pending handoff. Only changed defaults affect built-in clients.
+        if effect.default_changed {
             self.refresh_shortcut_route()?;
         } else if effect.changed || effect.speed_changed {
             // Renew the route and X11 menu policy even for same-mode edits.
@@ -445,10 +446,7 @@ mod tests {
             let revision = core.pages.permits[&LAYOUTS].wire.revision;
             core.field(LAYOUTS, revision, "layout.name", "Demo".into())?;
         } else {
-            let id = wdeck_layouts::copy(&core.db, wdeck_layouts::DESKTOP_ID, "Demo", false)?;
-            press(&mut core, "layout.library")?;
-            press(&mut core, &format!("layout.preset.{id}"))?;
-            press(&mut core, "layout.edit")?;
+            press(&mut core, "layout.preset.desktop")?;
         }
         for key in [
             "layout.options",
@@ -548,8 +546,10 @@ mod tests {
             core.open(Role::Home, Route::Layouts)?;
             let task = present_actor(core, LAYOUTS)?;
             for key in [
-                "layout.shortcuts",
-                "layout.shortcut.Down",
+                "layout.preset.desktop",
+                "layout.layer",
+                "layout.button.Down",
+                "layout.binding.tab.system",
                 "layout.binding.system.SwitchApplication",
             ] {
                 press(core, key)?;
@@ -584,9 +584,21 @@ mod tests {
         core.field(LAYOUTS, second.revision, key, String::new())?;
         assert_eq!(core.pages.permits[&LAYOUTS].wire.id, "layout.applications");
         press(&mut core, key)?;
+        let factory = core.layouts.preset(&core.db, None)?;
+        let editing_epoch = core.focus.epoch;
         press(&mut core, "layout.save")?;
+        assert_eq!(core.focus.epoch, editing_epoch);
+        let library = &core.pages.permits[&LAYOUTS].wire;
+        assert_eq!(library.id, "layout.library");
+        assert_eq!(core.layouts.preset(&core.db, None)?, factory);
+        let copy = library
+            .cursor
+            .strip_prefix("layout.preset.")
+            .context("saved copy")?;
+        let choose = format!("layout.default.{copy}");
+        press(&mut core, &choose)?;
         assert_eq!(
-            core.layouts.preset(&core.db, None)?.fn_bindings[&wdeck_input::Button::Down],
+            core.ui_layout()?.preset.fn_bindings[&wdeck_input::Button::Down],
             wdeck_input::Binding::SwitchApplication {
                 id: "two.desktop".into()
             }

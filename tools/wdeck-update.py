@@ -600,6 +600,81 @@ def system_registration_present():
     return False
 
 
+def system_fallback_allowed(managed):
+    """An explicit administrator retirement can supersede remembered inventory."""
+    if TARGET != TARGETS["aarch64"]:
+        return not managed
+    import pwd
+
+    marker = Path("/var/lib/wdeck-system-retired")
+    admin = Path("/var/lib/wdeck-admin")
+    pending = Path("/var/lib/wdeck-admin-transaction")
+    system = Path("/var/usrlocal/libexec/wdeck-system")
+
+    def absent(path):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return True
+        return False
+
+    try:
+        if not absent(pending) or not absent(system):
+            return False
+        if absent(marker):
+            return not managed
+        # The administrator already checked the physical model and signed
+        # materials. Never import code from a recovered user installation.
+        compatible = Path("/sys/firmware/devicetree/base/compatible")
+
+        def expected_receipt():
+            uid = pwd.getpwnam("armada").pw_uid
+            require(uid > 0 and uid == os.getuid() == os.geteuid())
+            board = read_regular(compatible, 1024).split(b"\0", 1)[0]
+            require(re.fullmatch(rb"[a-z0-9._+-]+,[a-z0-9._+-]+", board))
+            return f"wdeck-system-retired-v1 {uid} ".encode("ascii") + board + b"\n"
+
+        # Shared parent directories may remain. Check public service entries,
+        # not the contents of private state or the restricted polkit directory.
+        entries = (system, pending, Path("/etc/systemd/system/wdeck-system.service"),
+                   Path("/etc/dbus-1/system.d/org.wdeck.System1.conf"),
+                   Path("/var/usrlocal/share/dbus-1/system-services/org.wdeck.System1.service"),
+                   Path("/var/usrlocal/libexec/wdeck-power-session"),
+                   Path("/var/usrlocal/libexec/wdeck-armada-power/fan-service"),
+                   Path("/etc/systemd/system/armada-powerd.service.d/50-wdeck-fan.conf"),
+                   Path("/var/usrlocal/libexec/wdeck-update"),
+                   Path("/etc/systemd/system/wdeck-armada-update.service"))
+        parents = {parent for path in (*entries, compatible, Path("/etc/wdeck-system"))
+                   for parent in path.parents}
+
+        def evidence(info):
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
+                    and stat.S_IMODE(info.st_mode) == 0o644 and info.st_nlink == 1
+                    and info.st_size == len(expected))
+            return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+        def snapshot():
+            roots = []
+            for parent in (*parents, admin):
+                info = parent.lstat()
+                require(stat.S_ISDIR(info.st_mode) and info.st_uid == info.st_gid == 0
+                        and not info.st_mode & 0o022)
+                if parent == admin:
+                    require(stat.S_IMODE(info.st_mode) == 0o700)
+                roots.append((info.st_dev, info.st_ino))
+            require(not system_registration_present() and all(absent(path) for path in entries))
+            return roots, evidence(marker.lstat())
+
+        expected = expected_receipt()
+        before = snapshot()
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            require(evidence(os.fstat(fd)) == before[1] and stream.read(len(expected) + 1) == expected)
+            return expected_receipt() == expected and snapshot() == before and evidence(os.fstat(fd)) == before[1]
+    except (Failure, OSError, KeyError, ValueError):
+        return False
+
+
 def validate_inventory(raw):
     """Validate one bounded Inventory reply from a verified service owner."""
     require(len(raw) <= 8192, "system-state")
@@ -857,9 +932,9 @@ class Journal:
                 return "system-unavailable"
             if not unknown:
                 return None
-        elif managed or system_registration_present():
+        elif system_registration_present() or not system_fallback_allowed(managed):
             return "system-unavailable"
-        # No managed installation was observed. Preserve legacy protocol 1;
+        # No current managed installation. Preserve legacy protocol 1;
         # optional new materials do not install or replace any system files.
         for layout in layouts:
             if layout is not None and (not layout["protocol"]["min"] <= 1 <= layout["protocol"]["max"]

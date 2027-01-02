@@ -473,6 +473,13 @@ pub struct EditorTicket {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RemoteButton {
+    Left,
+    Middle,
+    Right,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub enum EditorReply {
     Ready,
     Rejected,
@@ -486,6 +493,13 @@ pub struct EditorText(pub String);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    RemotePointer {
+        generation: u64,
+        epoch: u64,
+        button: RemoteButton,
+        pressed: bool,
+        point: Option<(i16, i16)>,
+    },
     RemoteEditor {
         offer: EditorTicket,
         text: Option<EditorText>,

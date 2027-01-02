@@ -1684,6 +1684,42 @@ impl Core {
             && !self.switching.blocks_commands()
             && self.control.leaving.is_none()
             && self.monitor.interactive(self.managed);
+        if let InputEvent::RemotePointer {
+            generation,
+            window,
+            epoch,
+            button,
+            pressed,
+            point,
+        } = ev
+        {
+            use wdeck_input::remote::Button;
+            let Some(role) = Role::ALL.iter().copied().find(|r| {
+                !r.is_layer() && *r != Role::Bottom && self.ui.window(*r) == Some(window)
+            }) else {
+                return Ok(());
+            };
+            let live = interactive
+                && self.focus.page_receiver(generation, role) == Some(role)
+                && self.services.input.remote().status().epoch == epoch
+                && epoch != 0;
+            let button = match button {
+                Button::Left => RemoteButton::Left,
+                Button::Middle => RemoteButton::Middle,
+                Button::Right => RemoteButton::Right,
+            };
+            self.ui.emit(
+                role,
+                Event::RemotePointer {
+                    generation,
+                    epoch,
+                    button,
+                    pressed: live && pressed,
+                    point: point.filter(|_| live),
+                },
+            );
+            return Ok(());
+        }
         if let InputEvent::Screenshot(press) = ev {
             self.receive_screenshot(press, interactive);
             return Ok(());

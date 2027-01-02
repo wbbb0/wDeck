@@ -465,6 +465,14 @@ pub struct ActivityCoverage {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
+    RemotePointer {
+        generation: u64,
+        window: u32,
+        epoch: u64,
+        button: remote::Button,
+        pressed: bool,
+        point: Option<(i16, i16)>,
+    },
     DirectionProgress {
         token: DirectionToken,
         entered: u8,

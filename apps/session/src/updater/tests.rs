@@ -542,6 +542,30 @@ fn stale_route_key_cannot_rebind_another_local_snapshot() {
 }
 
 #[test]
+fn a_failed_install_is_not_a_missed_boot() {
+    for running in [false, true] {
+        let (mut c, _) = install_fixture();
+        c.prefs.deployment = Some("target".into());
+        c.expected = Some("ours".into());
+        if running {
+            c.observe_job(c.work_epoch, job("ours", "running", "install"), false);
+        }
+        let mut failed = job("ours", "failed", "install").unwrap().unwrap();
+        failed.error = Some("disk full".into());
+        c.observe_job(c.work_epoch, Ok(Some(failed)), false);
+        assert!(!c.active());
+        assert!(!c.review_deployment(&mut None));
+        assert_eq!(c.job_error, "disk full");
+        assert!(c.prefs.deployment.is_none() && c.missed_boot.is_none());
+    }
+    let (mut c, _) = install_fixture();
+    c.prefs.deployment = Some("prior".into());
+    c.observe_job(c.work_epoch, job("external", "running", "install"), false);
+    c.observe_job(c.work_epoch, job("external", "failed", "install"), false);
+    assert_eq!(c.prefs.deployment.as_deref(), Some("prior"));
+}
+
+#[test]
 fn a_missed_boot_is_rechecked_without_replaying_the_persistent_receipt() {
     let (mut c, _) = install_fixture();
     let mut notice = None;

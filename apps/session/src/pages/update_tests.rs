@@ -132,6 +132,20 @@ fn frontend_actor_bridge_projections() -> Result<()> {
         .pages
         .authorize(UPDATES, old, "frontend.install", "")
         .is_none());
+    // With no system or Steam cache there will be no route-key reply.
+    core.pages
+        .stacks
+        .insert(UPDATES, vec![View::Updates(Screen::Frontend)]);
+    core.render_page(UPDATES)?;
+    let old = page(&core).revision;
+    assert!(page(&core).accepts(old, "frontend.install", ""));
+    core.updater.network_changed();
+    core.update_tick()?;
+    assert!(page(&core).field("frontend.install").is_none());
+    assert!(core
+        .pages
+        .authorize(UPDATES, old, "frontend.install", "")
+        .is_none());
     let mut waiting = base.clone();
     waiting.as_object_mut().unwrap().extend(
         serde_json::json!({

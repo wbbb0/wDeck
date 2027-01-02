@@ -100,14 +100,13 @@ impl Center {
             self.job_error = "暂时无法确认更新任务，请稍后重试".into();
             return Change::Progress;
         };
-        if self.job.as_ref() == Some(&job) && self.expected.is_none() {
+        if self.job.as_ref() == Some(&job) {
             if job.state == "running" && !self.job_error.is_empty() {
                 self.job_error.clear();
                 return Change::Progress;
             }
             return Change::None;
         }
-        self.expected = None;
         self.last_receipt = Instant::now();
         let change = if job.state == "running" {
             if !previous {
@@ -119,10 +118,16 @@ impl Center {
             self.job_error.clear();
             Change::Progress
         } else if previous {
+            // Keep the accepted ID through progress reports. Only a matching
+            // failure can retire our expected boot, never a recovered foreign job.
+            let accepted = self.expected.take().is_some();
             self.next_job = None;
             self.prefs.system = None;
             self.job_error.clear();
             if job.state == "failed" {
+                if accepted && job.action == "install" {
+                    self.prefs.deployment = None;
+                }
                 self.job_error = job
                     .error
                     .clone()

@@ -449,6 +449,7 @@ pub(super) struct Center {
     armada: bool,
     warmup: bool,
     rebind: Rebind,
+    routes_changed: bool,
     last_receipt: Instant,
     next_auto: Instant,
     next_job: Option<Instant>,
@@ -498,6 +499,7 @@ impl Center {
             armada,
             warmup: true,
             rebind: Default::default(),
+            routes_changed: false,
             last_receipt: now,
             next_auto: now + Duration::from_secs(12),
             next_job: armada.then_some(now),
@@ -832,6 +834,7 @@ impl Center {
     }
 
     pub fn network_changed(&mut self) {
+        self.routes_changed = true;
         self.frontend.network_changed();
         self.banana.network_changed();
     }
@@ -843,6 +846,7 @@ impl Center {
             self.client.invalidate();
         }
         if system || client {
+            self.routes_changed = true;
             self.refresh_cached_routes();
         }
     }
@@ -1146,7 +1150,9 @@ impl Core {
         Ok(())
     }
     pub(super) fn update_tick(&mut self) -> Result<()> {
-        let mut render = false;
+        // Invalidating an offer may produce no worker reply. Revoke the old
+        // page permit even when there are no cached routes to rebind.
+        let mut render = std::mem::take(&mut self.updater.routes_changed);
         while let Ok(reply) = self.updater.rx.try_recv() {
             let mut save = false;
             let mut notice = None;

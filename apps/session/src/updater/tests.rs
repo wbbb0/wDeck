@@ -1,6 +1,46 @@
 use super::*;
 
 impl Center {
+    pub(crate) fn check_pending_timeout(
+        home: &std::path::Path,
+        lease: &wdeck_launcher::SteamClientLease,
+        watch: &steam::Watch,
+    ) {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let mut center = Center::for_platform(&db, false, true);
+        center.steam_lease(Some(lease), home);
+        assert!(center.observe_steam(0, Some((Phase::Pending, Box::new(watch.clone()))), home));
+        assert!(!center.observe_steam(0, None, home));
+        assert_eq!(center.phase, Some(Phase::Pending));
+        assert!(!center.observe_steam(1, None, home));
+        // A local read after timeout can re-offer the same update without
+        // Steam having to append another pending log record.
+        let Reply::Steam(generation, first) =
+            center.rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("missing initial read")
+        };
+        assert_eq!(
+            center
+                .client
+                .accept(generation, &mut center.prefs.client, first.report),
+            ProbeResult::Retry(Request::Local)
+        );
+        center.client_probe(home, Request::Local);
+        let Reply::Steam(_, latest) = center.rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("missing refreshed read")
+        };
+        assert!(latest.restart.is_some());
+        center.observation.restart = latest.restart;
+        // A late close failure may follow expiry of the original ticket.
+        center.steam_close_failed(home);
+        assert!(center.observation.restart.is_none());
+        center.stop_watching();
+        assert_eq!(center.phase, None);
+        assert!(!center.observe_steam(0, Some((Phase::Pending, Box::new(watch.clone()))), home));
+    }
+
     pub(crate) fn without_armada_fixture(db: &rusqlite::Connection) -> Self {
         Self::for_platform(db, false, false)
     }
@@ -88,7 +128,8 @@ fn armada_update_center_local_and_online_requests_share_only_their_own_workers()
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(core.updater.client.generation, 2);
-    assert!(!core.updater.client.error.is_empty());
+    assert!(core.updater.client.error.is_empty());
+    assert_eq!(core.updater.steam_status, steam::Status::Absent);
     assert_eq!(core.updater.system.generation, system_id);
     assert!(core.updater.system.checking());
     assert!(core.updater.prefs.client.is_none());
@@ -314,32 +355,47 @@ fn transport_evidence_requires_the_same_source_route_and_generation() {
     assert!(rejected.proxy.is_none());
 }
 
-fn local_client() -> steam::Local {
+pub(crate) fn native_fixture() -> bool {
+    if enabled("WD_STEAM_UPDATE_FIXTURE") {
+        return true;
+    }
+    let test = thread::current().name().unwrap().to_owned();
+    let temp = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test])
+        .env("WD_STEAM_UPDATE_FIXTURE", "1")
+        .env("WDECK_PLATFORM", "gamescope-x86_64")
+        .env("HOME", temp.path())
+        .env_remove("XDG_DATA_HOME")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+pub(crate) fn local_client() -> steam::Local {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join(".local/share/Steam");
     let package = root.join("package");
     fs::create_dir_all(&package).unwrap();
-    let (name, platform) = if wdeck_launcher::gamescope_x86() {
-        fs::create_dir(root.join("steamapps")).unwrap();
-        ("steam_client_ubuntu12", "ubuntu12")
-    } else {
-        fs::write(package.join("beta"), "steamdeck_stable").unwrap();
-        ("steam_client_steamdeck_stable_linuxarm64", "linuxarm64")
-    };
+    fs::create_dir(root.join("steamapps")).unwrap();
+    let (name, platform) = ("steam_client_ubuntu12", "ubuntu12");
     fs::write(package.join(format!("{name}.installed")), "VERSION=3").unwrap();
     fs::write(
         package.join(format!("{name}.manifest")),
         format!(r#""{platform}" {{ "version" "41" }}"#),
     )
     .unwrap();
-    steam::local(home.path()).unwrap()
+    steam::inspect(home.path(), None, None).unwrap()
 }
 
 #[test]
 fn restored_route_reuses_only_the_matching_persisted_result() {
+    if !super::native_fixture() {
+        return;
+    }
     let db = rusqlite::Connection::open_in_memory().unwrap();
     let mut center = Center::for_platform(&db, false, true);
-    center.client.local = Some(local_client());
+    center.client.local = Some(super::local_client());
     let now = db::now();
     center.prefs.client = Some(Cache {
         key: "home".into(),
@@ -364,6 +420,20 @@ fn restored_route_reuses_only_the_matching_persisted_result() {
     assert_eq!(center.latest(), Some(42));
     assert_eq!(center.client.last_attempt, now);
     assert!(!center.client.busy());
+    center.client.key.clear();
+    center.client.error = "offline".into();
+    center.restore_keys(keys(1, "home"));
+    assert_eq!(center.last(false), Some(now));
+    assert_eq!(center.client.error, "offline");
+    let peer = center.client.local.as_mut().unwrap();
+    let key = client_key(peer);
+    assert_eq!(key, "steam_client_ubuntu12|41");
+    peer.channel = "另一个显示名称".into();
+    assert_eq!(key, client_key(peer));
+    center.stop_watching();
+    assert!(center.client.local.is_none());
+    assert_eq!(center.steam_status, steam::Status::Unread);
+    assert_eq!(center.latest(), None);
 }
 
 #[test]
@@ -499,6 +569,9 @@ fn install_fixture() -> (Center, Proposal) {
 
 #[test]
 fn stale_route_key_cannot_rebind_another_local_snapshot() {
+    if !super::native_fixture() {
+        return;
+    }
     let peer = local_client();
     for current in [
         None,

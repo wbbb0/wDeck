@@ -182,7 +182,18 @@ fn armada_unfinished_shutdown_blocks_only_the_next_launch() -> anyhow::Result<()
         return Ok(());
     }
     let fixture = tempfile::tempdir()?;
-    let root = fixture.path();
+    let home = fixture.path();
+    let steam_root = home.join(".local/share/Steam");
+    let root = steam_root.as_path();
+    let package = root.join("package");
+    fs::create_dir_all(&package)?;
+    let manifest = "steam_client_linux_arm64_stable_linuxarm64";
+    fs::write(package.join(format!("{manifest}.installed")), b"VERSION=3")?;
+    fs::write(
+        package.join(format!("{manifest}.manifest")),
+        br#""linuxarm64" {"version" "41"}"#,
+    )?;
+
     fs::create_dir(root.join("steamapps"))?;
     fs::write(
         root.join("steamapps/libraryfolders.vdf"),
@@ -209,7 +220,8 @@ if [[ $2 == -ifrunning && $3 == -shutdown ]]; then
     for i in {1..500}; do [[ -e resume ]] && exit 0; read -r -t .02 -u 3; done
     exit 2
 fi
-exec ./steam -c 'for i in {1..500}; do [[ -e quit ]] && exit 0; read -r -t .02 -u 3; done' steam "$@"
+echo "[2026-12-26 04:31:06] Download skipped: /steam_client_linux_arm64_stable_linuxarm64 version 44, installed version 41, existing pending version 44" >>logs/bootstrap_log.txt
+exec ./steam -c 'for i in {1..500}; do [[ -e quit ]] && exit 0; read -r -t .02 -u 3; done' steam "$@" -clientbeta linux_arm64_stable
 "#,
         ]
         .concat(),
@@ -224,7 +236,7 @@ exec ./steam -c 'for i in {1..500}; do [[ -e quit ]] && exit 0; read -r -t .02 -
         client: Some(SteamClient::new(settings.clone())?),
         ..Default::default()
     };
-    let (tx, _rx) = crossbeam_channel::unbounded();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let deadline = Instant::now() + Duration::from_secs(5);
     let tick = || {
         assert!(Instant::now() < deadline);
@@ -235,6 +247,33 @@ exec ./steam -c 'for i in {1..500}; do [[ -e quit ]] && exit 0; read -r -t .02 -
         tick();
         steam.poll(&tx)?;
     }
+    let mut watch = rx
+        .try_iter()
+        .find_map(|e| match e {
+            Update::SteamWatch(w) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(watch.poll(), Some(launch::steam_update::Phase::Pending));
+    let lease = steam.lease.clone().unwrap();
+    crate::updater::Center::check_pending_timeout(home, &lease, &watch);
+    let local = launch::steam_update::inspect(home, Some(&lease), Some(&watch)).unwrap();
+    let pending = Box::new(launch::steam_update::Pending::offer(&lease, &watch, &local).unwrap());
+    assert_eq!(
+        steam.close(false, Some((Instant::now(), pending.clone())), &tx),
+        Err(launch::LauncherError::SteamNotReady)
+    );
+    steam.lease.as_mut().unwrap().generation = Uuid::new_v4();
+    assert_eq!(
+        steam.close(false, Some((deadline, pending.clone())), &tx),
+        Err(launch::LauncherError::SteamNotReady)
+    );
+    steam.lease = Some(lease);
+    assert_eq!(
+        steam.close(true, Some((deadline, pending)), &tx),
+        Err(launch::LauncherError::SteamActiveGame)
+    );
+    assert!(!steam.shutdown && steam.restart.is_none() && !root.join("control").exists());
     let main = steam.lease.as_ref().unwrap().client;
     let request = steam.client.as_mut().unwrap().shutdown(false)?;
     assert_eq!(request, SteamShutdown::Requested);

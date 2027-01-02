@@ -179,7 +179,7 @@ impl Core {
             current,
             Some(View::Updates(
                 Screen::Confirm(_)
-                    | Screen::RestartSteam
+                    | Screen::RestartSteam(_)
                     | Screen::Reboot(_)
                     | Screen::SwitchCore
                     | Screen::PrepareFrontend(_)
@@ -521,7 +521,7 @@ impl Core {
         let latest = u.latest().filter(|v| {
             u.client.error.is_empty() && u.client.local.as_ref().is_some_and(|l| *v > l.version)
         });
-        let field = if running && u.phase == Some(Phase::Pending) {
+        let field = if self.steam_restart_offer().is_some() {
             Field::new("steam.restart", "重启 Steam").primary()
         } else if let Some(version) = latest {
             if running {
@@ -949,7 +949,7 @@ impl Core {
                 Field::new("proxy", "网络代理").jump(),
             ]),
             Screen::Confirm(c) => prompt(c),
-            Screen::RestartSteam => confirm(
+            Screen::RestartSteam(_) => confirm(
                 "重启 Steam？",
                 "Steam 将在客户端重启时应用待安装更新。",
                 "重启 Steam",
@@ -1236,23 +1236,19 @@ impl Core {
                 return self.pop(r);
             }
             (Screen::Hub | Screen::Steam, "steam.open" | "steam.update") => {
-                self.updater.watch_steam(&self.paths.home);
                 return self.steam();
             }
             (Screen::Hub | Screen::Steam, "steam.restart") => {
-                return self.push(r, View::Updates(Screen::RestartSteam))
+                if let Some(offer) = self.steam_restart_offer() {
+                    return self.push(
+                        r,
+                        View::Updates(Screen::RestartSteam(Box::new(offer.clone()))),
+                    );
+                }
             }
-            (Screen::RestartSteam, "yes") => {
+            (Screen::RestartSteam(offer), "yes") => {
                 self.pop(r)?;
-                if self.updater.active() || !self.admit_task() {
-                    self.inform("系统正忙，请稍后重试");
-                    return Ok(());
-                }
-                if !self.tasks.present("steam") || self.updater.phase != Some(Phase::Pending) {
-                    self.inform("客户端状态已变，请重新检查");
-                    return Ok(());
-                }
-                self.restart_steam()?;
+                self.confirm_steam_restart(offer)?;
             }
             _ => return Ok(()),
         }

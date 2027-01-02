@@ -241,10 +241,6 @@ fn native_discovery(
     }
 }
 
-pub(crate) fn discover_at(home: &Path) -> SteamRootDiscovery {
-    discover(home, true)
-}
-
 pub(crate) fn state_at(home: &Path) -> SteamRootState {
     discover(home, false).state
 }

@@ -27,6 +27,7 @@ impl Core {
             u.os_probe(Request::Check);
         }
         if matches!(screen, Screen::Hub | Screen::Steam) {
+            u.resume_steam();
             u.client_probe(&self.paths.home, Request::Check);
         }
     }
@@ -82,6 +83,7 @@ impl Core {
             u.os_probe(Request::Local);
         }
         if matches!(screen, Screen::Hub | Screen::Steam) {
+            u.resume_steam();
             u.client_probe(&self.paths.home, Request::Local);
         }
         if explicit

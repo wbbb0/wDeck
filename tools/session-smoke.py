@@ -576,16 +576,25 @@ def preferences():
     assert wait("按键布局") == layouts_host
     assert clients("主页") == [origin]
     snap("layout-management")
-    key("Down", "Down", "Down", "Return")
-    snap("preset-library")
-    key("space", "Down", "Escape")
+    key("e", "Return")
+    snap("preset-draft")
+    key("Escape")
+    snap("preset-cancelled")
+    assert wait("按键布局") == layouts_host
     with sqlite3.connect(home / ".local/share/wdeck/library.sqlite") as db:
-        assert db.execute("SELECT count(*) FROM wdeck_layout_order").fetchone() == (0,)
-        key("space", "Down", "space")
-        order = db.execute("SELECT preset FROM wdeck_layout_order ORDER BY position").fetchall()
-        assert order[:2] == [("desktop",), ("example-vn",)], order
+        def presets():
+            return db.execute("SELECT id FROM wdeck_layout_presets").fetchall()
+        assert presets() == []
+        key("Return")
+        snap("preset-editor")
+        key("Menu")
+        snap("preset-saved")
+        [(copy,)] = presets()
+        key("space")
+        snap("preset-default")
+        assert db.execute("SELECT preset FROM wdeck_layout_default WHERE id=1").fetchone() == (copy,)
     stop()
-    print("Proxy migration, follow switches, delete cancellation and preset ordering passed")
+    print("Proxy migration, follow switches, delete cancellation and preset copy/default passed")
 
 def importer_lifetime():
     global p

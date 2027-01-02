@@ -5201,7 +5201,9 @@ def exercise_layout_library(app, out, tmp):
         values = {"layout.button." + k: v for k, v in parts.items()}
         values.update({"layout.stick.left": "方向键", "layout.stick.right": "鼠标移动"})
         function = {"layout.button.Up": "主屏键盘", "layout.button.Down": "切换系统监视器",
-                    "layout.button.South": "Ctrl + Shift + Alt + Enter"}
+                    "layout.button.South": "Esc", "layout.button.West": "禁用",
+                    "layout.button.North": "Ctrl + Shift + Alt + Enter",
+                    "layout.stick.right": "滚轮 · 18 格/秒"}
         geometry = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
         width, height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
         unit = min(width / 960, height / 536)
@@ -5211,10 +5213,10 @@ def exercise_layout_library(app, out, tmp):
             revision += 1
             send(link, {"Page": dict(base, revision=revision, style="List", **changes)})
 
-        def library(fn=False, initial=False):
+        def library(initial=False):
             previews = []
             fields = [dict(row, key="layout.defaults", label="默认设置", icon="settings",
-                           detail="桌面键鼠 · 1200 px/s"), layer, back,
+                           detail="桌面键鼠 · 1200 px/s"), back,
                       dict(base["fields"][4], key="layout.assign", label="默认布局",
                            control={"Choice": dict(items=names, index=1)}),
                       dict(base["fields"][5], key="layout.link", label="左右摇杆联动"),
@@ -5229,20 +5231,25 @@ def exercise_layout_library(app, out, tmp):
                     fields.append(dict(row, key=assign))
                 if more:
                     fields.append(dict(row, key=more, control="Menu"))
-                bindings = [dict(key=k, value=function.get(k, v) if fn else v,
-                                 inherited=k not in function) for k, v in values.items()]
+                bindings = [dict(key=k, value=v, fn_value=None if initial else function.get(k))
+                            for k, v in values.items()]
+                if i == 0:
+                    next(b for b in bindings if b["key"] == "layout.button.South").update(
+                        value="Ctrl + Shift + Alt + PageDown", fn_value="切换到名称很长的应用" * 4)
                 previews.append(dict(key=keys[i], set_default=assign, more=more, bindings=bindings))
             project(title="按键布局管理", fields=fields, cursor=keys[1] if initial else "",
-                    layout_library=dict(device=device, fn_layer=fn, defaults="layout.defaults",
+                    layout_library=dict(device=device, defaults="layout.defaults",
                                         presets=previews))
 
-        def editor():
+        def editor(fn=False):
             fields = [dict(row, key="layout.options", label="布局选项"), layer,
                       dict(row, key="layout.save", label="保存", footer=dict(nav="y", emphasis="Primary"))]
-            fields.extend(dict(row, key=k, value=function.get(k, v), control="Link") for k, v in values.items())
-            items = [dict(key=k, reset="", other=v, inherited=k not in function) for k, v in values.items()]
+            fields.extend(dict(row, key=k, value=function.get(k, v) if fn else v, control="Link")
+                          for k, v in values.items())
+            items = [dict(key=k, reset="", other=v if fn else function.get(k, v), inherited=k not in function)
+                     for k, v in values.items()]
             project(title="桌面键鼠 · 副本", id="layout.editor", fields=fields,
-                    device_map=dict(device=device, fn_layer=True, items=items))
+                    device_map=dict(device=device, fn_layer=fn, items=items))
 
         def nav(*buttons):
             for button in buttons:
@@ -5264,18 +5271,22 @@ def exercise_layout_library(app, out, tmp):
                 fence()
                 front = snap("base")
                 nav("x", "y", "rb")
-                expect_page_field(link, revision, "layout.layer")
-                library(fn=True)
-                fn = snap("fn")
+                xd("mousemove", "--window", win, width - round(84 * unit), round(88 * unit), "click", 1)
+                fence()
+                library()
+                both = snap("both")
                 # No moving or resizing the machine to accommodate longer rows.
-                box = (round(width * .45), round(unit * 125), round(width * .88), round(unit * 252))
-                assert front.crop(box).tobytes() == fn.crop(box).tobytes()
+                bottom = round((350 if device == "PocketDs" else 286) * unit)
+                box = (round(width * .43), round(unit * 119), round(width * .89), bottom)
+                assert front.crop(box).tobytes() == both.crop(box).tobytes()
+                rows = (round(width * .4), bottom, width, round(height * .88))
+                assert front.crop(rows).tobytes() != both.crop(rows).tobytes()
                 nav("a")
                 expect_page_field(link, revision, keys[1])
                 editor()
                 nav("a", "x", "y", "rb", "lb", "b")
                 assert read(link)["command"] == "Back"
-                library(fn=True)
+                library()
                 fence()
                 time.sleep(.35)
                 nav("a")
@@ -5285,10 +5296,14 @@ def exercise_layout_library(app, out, tmp):
                 time.sleep(.10)
                 ImageGrab.grab().convert("RGB").save(out / f"presets-{device}-{theme}-opening.png")
                 snap("editor")
+                nav("rb")
+                expect_page_field(link, revision, "layout.layer")
+                editor(fn=True)
+                snap("editor-fn")
                 nav("a", "b")
                 expect_page_field(link, revision, "layout.button.South")
                 assert read(link)["command"] == "Back"
-                library(fn=True)
+                library()
                 fence()
                 time.sleep(.10)
                 ImageGrab.grab().convert("RGB").save(out / f"presets-{device}-{theme}-closing.png")
@@ -5314,13 +5329,13 @@ def exercise_layout_library(app, out, tmp):
         nav("a", "lb", "b")
         expect_page_field(link, revision, "layout.button.South")
         assert read(link)["command"] == "Back"
-        library(fn=True)
+        library()
         nav("a")
         expect_page_field(link, revision, keys[1])
         editor()
         nav("a")
         expect_page_field(link, revision, "layout.button.LeftTrigger")
-        print("Layout previews, defaults, motion reversal, layer and view retention passed")
+        print("Dual-output previews, defaults, reversal, editor layer and view retention passed")
 
 
 def exercise_device_map(app, out, tmp, role):

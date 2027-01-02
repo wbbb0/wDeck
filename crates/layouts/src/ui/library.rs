@@ -87,7 +87,6 @@ impl Layouts {
             Action::Association(ids),
         );
         self.add_speed(db, &mut model)?;
-        model.button("layout.layer", "切换预览层", Action::ChangeLayer);
         if let Some(created) = &self.selected {
             model.page.cursor = format!("layout.preset.{created}");
         } else if self
@@ -101,7 +100,6 @@ impl Layouts {
         }
         model.page.layout_library = Some(Box::new(LayoutLibrary {
             device: self.device,
-            fn_layer: self.preview_fn,
             defaults: "layout.defaults".into(),
             presets: previews,
         }));
@@ -109,25 +107,28 @@ impl Layouts {
     }
 
     fn preview_bindings(&self, preset: &store::LayoutPreset) -> Vec<LayoutBinding> {
-        self.map_parts(preset, self.preview_fn)
-            .map(|part| LayoutBinding {
-                key: part.key(),
-                value: match part {
+        self.map_parts(preset, false)
+            .map(|part| {
+                let output = |layer| match part {
                     MapPart::Stick(right)
                         if matches!(
-                            StickOutput::current(preset, right, self.preview_fn),
+                            StickOutput::current(preset, right, layer),
                             StickOutput::Mode(StickMode::Mouse | StickMode::Scroll)
                         ) =>
                     {
-                        views::stick_summary(
-                            preset.stick_for_layer(usize::from(right), self.preview_fn),
-                        )
+                        views::stick_summary(preset.stick_for_layer(usize::from(right), layer))
                     }
-                    _ => part.map_value(self, preset, self.preview_fn),
-                },
-                inherited: self.preview_fn
-                    && !part.is_fn_source(preset)
-                    && !part.has_fn_override(preset),
+                    _ => part.map_value(self, preset, layer),
+                };
+                let value = output(false);
+                let fn_value = (part.has_fn_override(preset) && !part.is_fn_source(preset))
+                    .then(|| output(true))
+                    .filter(|other| *other != value);
+                LayoutBinding {
+                    key: part.key(),
+                    value,
+                    fn_value,
+                }
             })
             .collect()
     }

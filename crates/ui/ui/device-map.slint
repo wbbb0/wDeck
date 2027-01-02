@@ -3,7 +3,7 @@ import { PocketFrame, PocketFront, HandheldFront, AllyCase, ControllerFront, Top
 import { MapKey, MapTap, PhysicalKey, DirectionBacking, KeyTag } from "device-keys.slint";
 
 export struct MapFace { id: string, label: string, }
-export struct MapBinding { label: string, value: string, inherited: bool, }
+export struct MapBinding { label: string, value: string, fn-value: string, }
 
 export struct MapData {
     preset: string,
@@ -219,7 +219,7 @@ component MapSwitch inherits Rectangle {
 component PresetSummary inherits Rectangle {
     in property <MapData> data;
     private property <length> gap: 28 * Palette.u;
-    private property <length> row-height: 31 * Palette.u;
+    private property <length> row-height: 28 * Palette.u;
     private property <int> capacity: max(0, floor(self.height / row-height)) * 2;
     for entry[i] in root.data.summary : Rectangle {
         visible: i < root.capacity;
@@ -229,23 +229,25 @@ component PresetSummary inherits Rectangle {
         y: floor(i / 2) * self.height;
         Rectangle { height: max(1px, 0.75 * Palette.u); y: 0px; background: Palette.line; }
         Label {
-            x: 0px; width: 63 * Palette.u;
-            text: entry.label;
-            color: root.data.fn-layer && !entry.inherited ? Palette.accent-ink : Palette.subtle;
-            font-size: 14 * Palette.u;
-            font-weight: 650;
+            x: 0px; width: 55 * Palette.u; text: entry.label;
+            color: Palette.subtle; font-size: 12.5 * Palette.u; font-weight: 650;
         }
-        Label {
-            x: 65 * Palette.u;
-            width: max(0px, parent.width - self.x - (inherited.visible ? inherited.width : 0px));
-            text: entry.value; font-size: 15 * Palette.u; font-weight: 600;
-        }
-        inherited := Label {
-            visible: root.data.fn-layer && entry.inherited;
-            x: parent.width - self.width;
-            width: 38 * Palette.u;
-            horizontal-alignment: right;
-            text: "继承"; font-size: 12.5 * Palette.u; color: Palette.subtle;
+        Rectangle {
+            x: 57 * Palette.u; width: max(0px, parent.width - self.x);
+            private property <length> room: max(0px, self.width - slash.width);
+            base := Label {
+                x: 0px; text: entry.value; font-size: 13 * Palette.u; font-weight: 600;
+                width: min(self.preferred-width, max(parent.room / 2, parent.room - other.preferred-width));
+            }
+            slash := Label {
+                x: base.width; width: entry.fn-value == "" ? 0px : 14 * Palette.u;
+                text: "/"; horizontal-alignment: center; color: Palette.subtle;
+                visible: self.width > 0px; font-size: 13 * Palette.u;
+            }
+            other := Label {
+                x: slash.x + slash.width; width: max(0px, parent.width - self.x);
+                text: entry.fn-value; font-size: 13 * Palette.u; font-weight: 600;
+            }
         }
     }
 }
@@ -282,8 +284,8 @@ export component DeviceMapView inherits Rectangle {
     if root.summary > 0 : Label {
         x: root.rail-width + root.inset;
         y: 10 * root.unit; height: 36 * root.unit;
-        width: max(0px, root.width - self.x - root.inset - 198 * root.unit);
-        text: root.data.preset; font-size: 22 * Palette.u; font-weight: 700;
+        width: max(0px, root.width - self.x - root.inset);
+        text: root.data.preset; font-size: 20 * Palette.u; font-weight: 700;
         opacity: root.summary;
     }
     if root.summary > 0 : PresetSummary {
@@ -310,11 +312,12 @@ export component DeviceMapView inherits Rectangle {
         color: Palette.warning; font-size: 14 * root.unit;
     }
     if root.data.can-layer : MapSwitch {
+        opacity: root.details;
         x: root.width - root.inset - self.width; y: 10 * root.unit; unit: root.unit;
         choices: [{id:"base",label:"基础层"},{id:"fn",label:"Fn 层"}];
         current: root.data.fn-layer ? "fn" : "base"; accent: true;
         prefix: "map-layer:"; shortcut: "RB"; prompt-side: PromptSide.right;
-        context: root.data.context; interactive: root.interactive;
+        context: root.data.context; interactive: root.editing;
         activated(action) => { root.click(action); }
     }
     machine := Rectangle {

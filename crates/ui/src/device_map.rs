@@ -186,7 +186,6 @@ impl Context {
                 library,
                 rail.selected(library)?,
                 SharedString::from(rail.rows.field()?.label.as_str()),
-                rail.permitted.contains("layout.layer"),
             ))
         });
         if preview.is_none() && page.device_map.is_none() {
@@ -206,8 +205,8 @@ impl Context {
         }
         self.w.set_map_library(page.layout_library.is_some());
         self.w.set_map_visible(true);
-        let (device, fn_layer, can_layer) = if let Some((library, _, _, can_layer)) = &preview {
-            (library.device, library.fn_layer, *can_layer)
+        let (device, fn_layer, can_layer) = if let Some((library, _, _)) = &preview {
+            (library.device, false, false)
         } else {
             let map = page.device_map.as_ref().unwrap();
             (
@@ -257,7 +256,7 @@ impl Context {
             note: page.note.as_str().into(),
             ..previous
         };
-        if let Some((_, preset, name, _)) = preview {
+        if let Some((_, preset, name)) = preview {
             data.preset = name;
             sync_rows(
                 data.summary.clone(),

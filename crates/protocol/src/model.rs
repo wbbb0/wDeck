@@ -1426,13 +1426,14 @@ pub struct DeviceMap {
     pub items: Vec<MapItem>,
 }
 
-/// A read-only, already resolved value for the library's current layer.
+/// Resolved base value with the distinct Fn output, if any.
 /// The key identifies a physical control, never an editor action permit.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LayoutBinding {
     pub key: String,
     pub value: String,
-    pub inherited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fn_value: Option<String>,
 }
 
 /// These action keys reference the authoritative fields of the current page.
@@ -1446,11 +1447,10 @@ pub struct LayoutPreview {
 }
 
 /// The defaults row and presets form the navigation rail. Other content
-/// fields (except layout.layer) are the ordinary controls of the defaults pane.
+/// fields are the ordinary controls of the defaults pane.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LayoutLibrary {
     pub device: DeviceKind,
-    pub fn_layer: bool,
     pub defaults: String,
     pub presets: Vec<LayoutPreview>,
 }

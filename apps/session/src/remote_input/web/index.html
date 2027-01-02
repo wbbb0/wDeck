@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>远程输入 · wDeck</title>
+  <link rel="stylesheet" href="./style.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <header>
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="2" y="4" width="20" height="16" rx="3"/>
+      <path d="M2 14h20M12 14v6"/>
+    </svg>
+    <h1>远程输入</h1>
+    <span id="status" role="status">正在连接</span>
+    <button id="leave" hidden>断开</button>
+  </header>
+  <section id="idle">
+    <p id="reason" role="status"></p>
+    <button id="join" hidden>重新连接</button>
+    <noscript>请启用 JavaScript 后重新打开页面</noscript>
+  </section>
+  <main hidden id="controls">
+    <div id="compose">
+      <input id="draft" type="text" placeholder="输入文字" aria-label="发送到掌机的文字"
+        autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done">
+      <button id="send" disabled>发送</button>
+    </div>
+    <div id="surface" role="group" aria-label="触控板和双向滚轮">
+      <button data-pad="move" aria-label="触控板，滑动移动指针，轻点左键">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="4" width="20" height="16" rx="3"/>
+          <path d="M2 14h20M12 14v6"/>
+        </svg>
+        触控板<span id="mark" hidden></span>
+      </button>
+      <button data-pad="vertical" aria-label="纵向滚轮，上下滑动">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
+        <span></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <button data-pad="horizontal" aria-label="横向滚轮，左右滑动">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
+        <span></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+    </div>
+    <div id="buttons" role="group" aria-label="鼠标三键">
+      <button data-pad="left">左键</button>
+      <button data-pad="middle">中键</button>
+      <button data-pad="right">右键</button>
+    </div>
+    <p id="feedback" role="status"></p>
+  </main>
+</body>
+</html>

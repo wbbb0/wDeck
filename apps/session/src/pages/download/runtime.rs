@@ -3,23 +3,26 @@ use crate::downloads::transfer::Event as Transfer;
 
 impl Core {
     pub(crate) fn refresh_browser_downloads(&mut self) -> Result<()> {
-        if self.focus.valid(self.focus.epoch, DOWNLOADS)
-            && matches!(
-                self.pages.view_ref(DOWNLOADS),
-                Some(View::Download(
-                    Screen::List
-                        | Screen::More
-                        | Screen::Browser
-                        | Screen::DisableBrowser
-                        | Screen::Rules
-                        | Screen::ReviewRule
-                        | Screen::Rule(_)
-                        | Screen::Firefox(..)
-                        | Screen::Intent(_)
-                        | Screen::Discard(_)
-                ))
-            )
-        {
+        // The first frame can already contain the old connection state before
+        // focus is confirmed. Refresh its projection without granting input.
+        if self.focus.displayed_page().is_some_and(|target| {
+            target.role == Some(DOWNLOADS)
+                && self.pages.management_task(DOWNLOADS) == Some(&target.task)
+        }) && matches!(
+            self.pages.view_ref(DOWNLOADS),
+            Some(View::Download(
+                Screen::List
+                    | Screen::More
+                    | Screen::Browser
+                    | Screen::DisableBrowser
+                    | Screen::Rules
+                    | Screen::ReviewRule
+                    | Screen::Rule(_)
+                    | Screen::Firefox(..)
+                    | Screen::Intent(_)
+                    | Screen::Discard(_)
+            ))
+        ) {
             self.render_page(DOWNLOADS)?;
         }
         Ok(())

@@ -384,10 +384,24 @@ pub fn download(
         let mut buf = [0u8; 1024];
         let prefix = &mut buf[..p.bytes.min(1024) as usize];
         file.read_exact_at(prefix, 0)?;
-        let prefix = prefix
+        let mut prefix = prefix
             .strip_prefix(b"\xEF\xBB\xBF")
             .unwrap_or(prefix)
             .trim_ascii_start();
+        // Skip common markup preambles without scanning past the prefix.
+        loop {
+            let end: &[u8] = if prefix.starts_with(b"<!--") {
+                b"-->"
+            } else if prefix.starts_with(b"<?xml") {
+                b"?>"
+            } else {
+                break;
+            };
+            let Some(at) = prefix.windows(end.len()).position(|w| w == end) else {
+                break;
+            };
+            prefix = prefix[at + end.len()..].trim_ascii_start();
+        }
         if [
             "<!doctype html",
             "<html",

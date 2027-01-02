@@ -114,6 +114,15 @@ test("site preferences are bounded and eviction preserves every active pause", a
   assert.equal(await f.api.snapshot(first), null);
 });
 
+test("evicting a preference cannot invalidate an unrelated site's transfer", async () => {
+  const f = fixture();
+  const busy = await f.api.snapshot(first);
+  for (let n = 0; n < 129; n++) await f.set("site", false, 15, "https://p" + n + ".example.org");
+  assert.ok(f.api.valid(busy));
+  f.api.forget(busy);
+  assert.ok(!f.api.valid(busy));
+});
+
 test("pending writes block only affected captures and serialize independent edits", async () => {
   const f = fixture();
   const token = await f.api.snapshot(first);

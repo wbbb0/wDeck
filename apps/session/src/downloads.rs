@@ -93,6 +93,8 @@ pub(crate) struct Record {
     pub completed: Option<i64>,
     pub attempt: u64,
     pub site: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator: Option<String>,
     pub name: String,
     pub manual: bool,
     pub replay: bool,

@@ -604,7 +604,10 @@ fn frame_actor_firefox_socket_reserve_commit_and_query_publish_once() -> Result<
         browser.send(core, confirmation("commit", id, &lease))?;
         assert_eq!(core.downloads.tasks.len(), 1);
         let task = core.downloads.tasks[0].id();
-        assert!(!core.downloads.tasks[0].record.replay && core.downloads.tasks[0].record.direct);
+        let record = &core.downloads.tasks[0].record;
+        assert!(!record.replay && record.direct);
+        assert_eq!(record.initiator.as_deref(), Some("https://example.org"));
+        assert_eq!(record.site, "127.0.0.1");
         drop(browser);
         forward(core)?;
         let (mut browser, new_lease) = receiver(core, profile)?;

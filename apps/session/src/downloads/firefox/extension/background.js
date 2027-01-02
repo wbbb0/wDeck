@@ -159,12 +159,12 @@ function connect() {
 
 function permissionsChanged(event) {
   if (event.origins?.length) {
-    invalidateCapture();
+    invalidateCapture(event.origins);
     changed();
   }
 }
 
-browser.permissions.onAdded.addListener(permissionsChanged);
+browser.permissions.onAdded.addListener(changed);
 browser.permissions.onRemoved.addListener(permissionsChanged);
 browser.runtime.onStartup.addListener(connect);
 browser.runtime.onMessage.addListener((message, sender) => {

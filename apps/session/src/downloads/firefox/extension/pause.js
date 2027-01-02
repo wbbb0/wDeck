@@ -7,12 +7,15 @@ const capturePauses = (() => {
   const limit = 128;
   const choices = [0, 5, 15, 30, 60, 120];
   const pending = new Map();
+  // Only live navigations need revocation. Preference eviction must not affect
+  // an unrelated request whose browser response has already been cancelled.
+  const captures = new Set();
   let records, loading, serial = Promise.resolve();
   const globalDefault = blank();
   let empty = blank();
 
   function blank() {
-    return {minutes: 0, until: 0, revision: crypto.randomUUID(), generation: crypto.randomUUID()};
+    return {minutes: 0, until: 0, revision: crypto.randomUUID()};
   }
 
   function site(value) {
@@ -29,8 +32,7 @@ const capturePauses = (() => {
     if (!choices.includes(row?.minutes) || !Number.isSafeInteger(row.until) ||
         row.until < -1 || (row.until === -1 && row.minutes !== 0) ||
         (row.until > 0 && !row.minutes) || typeof row.revision !== "string" ||
-        row.revision.length !== 36 || typeof row.generation !== "string" ||
-        row.generation.length !== 36) throw Error("暂停记录无效");
+        row.revision.length !== 36) throw Error("暂停记录无效");
   }
 
   async function load() {
@@ -63,17 +65,20 @@ const capturePauses = (() => {
   }
 
   function valid(token) {
-    if (!token || !records || pending.get("all") || pending.get(token.origin)) return false;
+    if (!captures.has(token) || !records || pending.get("all") || pending.get(token.origin)) return false;
     const now = Date.now();
-    return token.all === row("all").generation && token.site === row(token.origin).generation &&
-      !active(row("all"), now) && !active(row(token.origin), now);
+    return !active(row("all"), now) && !active(row(token.origin), now);
   }
 
   async function snapshot(origin) {
     if (!site(origin) || pending.get("all") || pending.get(origin)) return null;
     await ready();
-    const token = {origin, all: row("all").generation, site: row(origin).generation};
-    return valid(token) ? token : null;
+    if (captures.size >= 32) return null;
+    const token = {origin};
+    captures.add(token);
+    if (valid(token)) return token;
+    captures.delete(token);
+    return null;
   }
 
   // The storage API has no compare-and-set. Serialize panel writes and
@@ -128,11 +133,15 @@ const capturePauses = (() => {
           next.delete(victim[0]);
           evicted = true;
         }
-        const generation = checked ? crypto.randomUUID() : row(id).generation;
-        next.set(id, {minutes, until, revision: crypto.randomUUID(), generation});
+        if (checked) {
+          for (const token of captures) {
+            if (id === "all" || token.origin === id) captures.delete(token);
+          }
+        }
+        next.set(id, {minutes, until, revision: crypto.randomUUID()});
         await browser.storage.local.set({[key]: [...next]});
         records = next;
-        // Old absence tokens must not revive when their site is evicted.
+        // Reject stale edits made from a popup opened before eviction.
         if (evicted) empty = blank();
       });
     } finally {
@@ -142,5 +151,5 @@ const capturePauses = (() => {
     return true;
   }
 
-  return {snapshot, valid, status, action};
+  return {snapshot, valid, status, action, forget: token => captures.delete(token)};
 })();

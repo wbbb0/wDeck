@@ -6,7 +6,7 @@ const requests = new Map();
 const utf8 = new TextEncoder();
 const blockedText = /[\\\p{Cc}\p{Cf}\p{Cs}]/u;
 const formats = /\.(?:zip|rar|7z|exe|iso|msi|tar|tgz|gz|bz2|xz|zst|deb|rpm|appimage)$/i;
-const protectedFile = /\.(?:xpi|crx|js|mjs|html?|xhtml|svg|css|xml|pdf|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|ico)$/i;
+const protectedFile = /\.(?:xpi|crx|[cm]?js|html?|xhtml|svgz?|css|xml|pdf|woff2?|ttf|otf|eot|ttc|png|apng|jpe?g|gif|webp|avif|ico|bmp|tiff?|heic|heif|jxl)$/i;
 const packageType = /^application\/(?:zip|x-zip-compressed|x-rar-compressed|vnd\.rar|x-7z-compressed|x-iso9660-image|x-msdownload|x-msdos-program|x-dosexec|vnd\.microsoft\.portable-executable|x-tar|gzip|x-gzip|x-bzip2|x-xz|zstd)$/;
 let transfer;
 let exchange;
@@ -123,7 +123,7 @@ function beforeRequest(d) {
   if (!source || !target) return;
   const now = Date.now();
   for (const run of requests.values()) {
-    if (run !== transfer && now - run.start > 60000) requests.delete(run.id);
+    if (run !== transfer && now - run.start > 60000) release(run);
   }
   if (requests.size >= 32) return;
   const origin = source.origin;
@@ -172,11 +172,17 @@ function command(run, type) {
   return {type, request: run.request, lease: run.lease, expires: Date.now() + 3500};
 }
 
+function forget(run) {
+  requests.delete(run.id);
+  run.pause?.then(token => capturePauses.forget(token));
+}
+
 function release(run) {
   if (requests.get(run.id) !== run) return;
-  requests.delete(run.id);
+  forget(run);
   if (run !== transfer) return;
   transfer = undefined;
+  run.unblock?.(false);
   clearTimeout(run.timer);
   if (run.request) {
     if (exchange?.request === run.request) exchange.finish();
@@ -194,8 +200,11 @@ function release(run) {
   }
 }
 
-function invalidateCapture() {
-  for (const run of requests.values()) release(run);
+function invalidateCapture(origins) {
+  for (const run of requests.values()) {
+    if (!origins || origins.some(pattern => run.hosts?.has(pattern) || pattern.includes("://*") ||
+        pattern === "<all_urls>")) release(run);
+  }
 }
 
 function captureDisconnected(conn) {
@@ -242,7 +251,7 @@ async function reserve(run, name) {
 async function decide(run, name) {
   transfer = run;
   run.until = Date.now() + 500;
-  const expired = new Promise(resolve => { run.timer = setTimeout(resolve, 500); });
+  const expired = new Promise(resolve => { run.unblock = resolve; run.timer = setTimeout(resolve, 500); });
   const ok = await Promise.race([reserve(run, name), expired]).catch(() => false);
   clearTimeout(run.timer);
   if (!ok || Date.now() >= run.until || !live(run)) {
@@ -278,7 +287,7 @@ async function report(result) {
 
 async function confirm(run) {
   clearTimeout(run.timer);
-  requests.delete(run.id);
+  forget(run);
   let result = await askHost(run.conn, command(run, "commit"), "committed");
   if (run.conn === current && (!result || result.status === "unknown")) {
     result = await askHost(run.conn, {type: "query", request: run.request}, "committed");

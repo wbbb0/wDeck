@@ -406,7 +406,11 @@ impl Core {
                                 "单连接".to_owned()
                             };
                             p.path("name", "文件名", std::path::Path::new(&r.name));
-                            p.push(Field::new("origin", "来源").value(&r.site).readonly());
+                            p.push(
+                                Field::new("origin", "来源")
+                                    .value(r.initiator.as_deref().unwrap_or(&r.site))
+                                    .readonly(),
+                            );
                             p.path("path", "保存到", r.dest.path());
                             p.push(
                                 Field::new("mode", mode)

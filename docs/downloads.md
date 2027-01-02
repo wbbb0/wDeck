@@ -56,4 +56,4 @@
 
 ## 回归
 
-使用独立 Linux 副本，运行 `cargo test --locked -p wdeck-session -- downloads::` 和 `bash tools/check-linux --ui`。回环测试覆盖同一文件八段续传、无重放、关闭、暂停、人工睡眠事件、数据库拒写、受限工作进程回收和同名发布。Xvfb 覆盖真实管理实例、返回来源、手柄与键鼠、长清单和双主题。扩展另跑 `node --test apps/session/src/downloads/firefox/test_menu.cjs`。设备另查正式库与运行版本，隔离测试文件和个人资料。
+使用独立 Linux 副本，运行 `cargo test --locked -p wdeck-session -- downloads::` 和 `bash tools/check-linux --ui`。回环测试覆盖同一文件八段续传、无重放、关闭、暂停、人工睡眠事件、数据库拒写、受限工作进程回收和同名发布。Xvfb 覆盖真实管理实例、返回来源、手柄与键鼠、长清单和双主题。装有 Node.js 时，检查脚本还会运行扩展菜单和暂停控制测试。浏览器升级、休眠和请求归属请按[隔离实测步骤](../tests/firefox/README.md)验证。设备另查正式库与运行版本，隔离测试文件和个人资料。

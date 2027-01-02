@@ -11,6 +11,11 @@ fi
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+if command -v node >/dev/null; then
+    node --test apps/session/src/downloads/firefox/test_*.cjs
+else
+    echo "Firefox extension JavaScript tests skipped (Node.js unavailable)" >&2
+fi
 for script in arm enter entry supervise startup controller.sh wdeck-login; do
     /usr/bin/bash -n "platform/armada/$script"
 done

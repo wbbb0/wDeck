@@ -143,6 +143,13 @@ fn direct_downloads_reject_disguised_login_pages_without_an_extra_request() {
             true,
         ),
         ("application/zip", "<HTML lang=en>", true),
+        ("application/zip", "<!-- proxy -->\r\n<html>", true),
+        (
+            "application/zip",
+            "<?xml version='1.0'?> <!-- auth --> <form>",
+            true,
+        ),
+        ("application/zip", "<!-- note --> <header>", false),
         ("application/zip", "<header>ok", false),
         ("application/zip", "PK", false),
     ] {

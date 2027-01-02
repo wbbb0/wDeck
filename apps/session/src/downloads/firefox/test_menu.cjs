@@ -90,6 +90,7 @@ async function fixture({stored = {}, allowed = true, origins = [site], pause = t
   let paused = false, epoch = 0;
   const capturePauses = {
     async snapshot(origin) { return paused ? null : {epoch, origin}; },
+    forget() {},
     valid(token) { return !paused && token.epoch === epoch; },
     async action(msg) { epoch++; paused = msg.paused; },
     async status(origin) { return {origin, paused}; },
@@ -306,11 +307,11 @@ test("skip private, non-navigation, unsafe URLs, ambiguous names, pages and prev
     ...["image", "script", "sub_frame", "xmlhttprequest", "font"].map(type => ({type})),
     ...["blob:https://example.invalid/x", "file:///tmp/game.zip",
         "https://secret@example.invalid/item", url + "#token",
-        ...["game.xpi", "game.js", "login.html", "image.svg", "folder/%00name", "a%2fb",
+        ...["test.BMP", "img.svgz", "font.eot", "script.cjs", "game.xpi", "game.js", "login.html", "image.svg", "folder/%00name", "a%2fb",
             "a%5Cb", "a?token=private", "file?sig=1", "a?v=1&v=2", "a?download=%31",
             "a?dl=1&", "a?" + "v=1&".repeat(1200)].map(path => origin + "/" + path)]
       .map(url => ({url})),
-    ...["inline", "attachment; filename=../x", "attachment; filename=setup.xpi",
+    ...["attachment; filename=font.EOT", "attachment; filename*=UTF-8''test.svgz", "inline", "attachment; filename=../x", "attachment; filename=setup.xpi",
         'attachment; filename="a\\b.zip"', "attachment; filename=a; filename=b",
         "attachment; filename*=UTF-8''%00evil", "attachment; filename*=latin-1''binary",
         "attachment; filename=" + "游".repeat(86), "attachment; filename=abc\u202eabc"]
@@ -456,6 +457,34 @@ test("a redirect from a sensitive link is not a new public request", async () =>
   f.begin();
   assert.equal(f.headers(), undefined);
   assert.equal(f.messages.length, 1);
+});
+
+test("revocation resolves the blocking listener during a frozen receipt write", async () => {
+  const f = await ready();
+  const {decision} = await held(f);
+  let finish;
+  f.browser.storage.local.set = () => new Promise(resolve => { finish = resolve; });
+  f.reply("reserved");
+  await tick();
+  let settled = false;
+  decision.then(answer => { settled = !answer?.cancel; });
+  f.browser.permissions.onRemoved.emit({origins: [site]});
+  await tick();
+  assert.ok(settled);
+  finish();
+  await tick();
+  assert.equal(f.messagesOf("abort").length, 1);
+});
+
+test("unrelated permission edits do not abandon an already cancelled attachment", async () => {
+  const f = await ready();
+  await arm(f);
+  f.browser.permissions.onRemoved.emit({origins: ["https://other.invalid/*"]});
+  f.browser.permissions.onAdded.emit({origins: ["https://new.invalid/*"]});
+  f.error();
+  await tick();
+  assert.equal(f.messagesOf("commit").length, 1);
+  f.reply("committed", {status: "queued"});
 });
 
 test("slow or failed receipt storage leaves the download with Firefox", async () => {
